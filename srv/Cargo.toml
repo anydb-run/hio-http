@@ -1,0 +1,175 @@
+
+[package]
+name = "hio_srv"
+version = "0.2.3"
+readme = "README.md"
+description = "Thread-per-core HTTP/1.1, HTTP/2 and HTTP/3 server for hio: zero-copy request parsing, generic routing, middleware layers, streaming responses and graceful shutdown"
+keywords = ["http", "server", "http2", "http3", "router"]
+categories = ["network-programming", "web-programming::http-server"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["compress"]
+compress = ["dep:hio_compress"]
+tls = ["dep:hio_tls"]
+h2 = ["dep:hio_h2", "dep:ihash"]
+h3 = ["tls", "dep:hio_h3", "dep:hio_quic", "dep:hio_udp"]
+
+[lints]
+workspace = true
+
+[dependencies]
+itoa = "1.0.19"
+memchr = "2.8.4"
+smallvec = "1.16.7"
+thiserror = "2.0.21"
+
+[dependencies.log]
+version = "0.4.35"
+features = ["kv"]
+
+[dependencies.hio_buf]
+version = "0.2.4"
+path = "../../core/buf"
+
+[dependencies.hio_compress]
+version = "0.2.2"
+path = "../compress"
+optional = true
+
+[dependencies.hio_exec]
+version = "0.2.4"
+path = "../../core/exec"
+
+[dependencies.hio_http_base]
+version = "0.2.3"
+path = "../http_base"
+
+[dependencies.hio_h3]
+version = "0.2.3"
+path = "../h3"
+optional = true
+
+[dependencies.hio_quic]
+version = "0.2.3"
+path = "../../rpc/quic"
+optional = true
+
+[dependencies.hio_h2]
+version = "0.2.3"
+path = "../h2"
+optional = true
+
+[dependencies.hio_http1]
+version = "0.2.0"
+path = "../http1"
+
+[dependencies.hio_net]
+version = "0.2.0"
+path = "../../net/net"
+
+[dependencies.hio_signal]
+version = "0.2.0"
+path = "../../driver/signal"
+
+[dependencies.hio_sync]
+version = "0.2.2"
+path = "../../core/sync"
+
+[dependencies.hio_tcp]
+version = "0.2.1"
+path = "../../net/tcp"
+
+[dependencies.hio_tls]
+version = "0.2.0"
+path = "../../tls/tls"
+optional = true
+
+[dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]
+
+[dependencies.hio_udp]
+version = "0.2.0"
+path = "../../net/udp"
+optional = true
+
+[dependencies.ihash]
+version = "0.3.0"
+optional = true
+
+[dev-dependencies]
+rustls-graviola-quic = "0.4.9"
+
+[dev-dependencies.hio_compress]
+path = "../compress"
+version = "0.2.1"
+
+[dev-dependencies.hio_quic_dcid]
+path = "../../rpc/quic_dcid"
+version = "0.1.1"
+
+[dev-dependencies.hio_quic]
+path = "../../rpc/quic"
+features = ["test-support"]
+version = "0.2.2"
+
+[dev-dependencies.hio_restart]
+path = "../../rpc/restart"
+features = ["test-support"]
+version = "0.2.2"
+
+[dev-dependencies.hio_test_http]
+path = "../test/test_http"
+version = "0.1.0"
+
+[dev-dependencies.rustls]
+version = "0.23.49"
+default-features = false
+features = ["std", "tls12"]
+
+[dev-dependencies.hio]
+version = "0.2.3"
+path = "../.."
+default-features = false
+features = ["tcp", "udp", "uds", "signal", "fs", "epoll", "uring"]
+
+[dev-dependencies.hio_dns]
+path = "../../net/dns"
+version = "0.2.0"
+
+[dev-dependencies.hio_mock]
+path = "../../core/mock"
+version = "0.2.1"
+
+[dev-dependencies.hio_req]
+path = "../req"
+features = ["tls"]
+version = "0.2.2"
+
+[dev-dependencies.hio_tls]
+path = "../../tls/tls"
+version = "0.2.0"
+
+[dev-dependencies.hio_fixture]
+version = "0.1.0"
+path = "../../core/test/fixture"
+
+[[example]]
+name = "proto_bench"
+required-features = ["h2", "h3"]

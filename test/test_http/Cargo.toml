@@ -1,0 +1,61 @@
+
+[package]
+name = "hio_test_http"
+version = "0.1.0"
+description = "Shared HTTP/1.1 wire client and server fixture for the hio integration tests"
+keywords = ["http", "test", "client"]
+categories = ["development-tools::testing"]
+
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[lints]
+workspace = true
+
+[dependencies.hio_buf]
+version = "0.2.4"
+path = "../../../core/buf"
+
+[dependencies.hio_exec]
+version = "0.2.4"
+path = "../../../core/exec"
+
+[dependencies.hio_http_base]
+version = "0.2.3"
+path = "../../http_base"
+
+[dependencies.hio_mock]
+version = "0.2.2"
+path = "../../../core/mock"
+
+[dependencies.hio_net]
+version = "0.2.0"
+path = "../../../net/net"
+
+[dependencies.hio_signal]
+version = "0.2.0"
+path = "../../../driver/signal"
+
+[dependencies.hio_srv]
+version = "0.2.3"
+path = "../../srv"
+default-features = false
+
+[dependencies.hio_tcp]
+version = "0.2.1"
+path = "../../../net/tcp"
+
+[dependencies.hio_trait]
+version = "0.2.2"
+path = "../../../core/trait"
+features = ["std"]

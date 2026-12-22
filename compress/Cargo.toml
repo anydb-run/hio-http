@@ -1,0 +1,41 @@
+
+[package]
+name = "hio_compress"
+version = "0.2.2"
+description = "Zero-dyn HTTP content-coding contract for hio: RFC 9110 Accept-Encoding negotiation plus Zstandard, Brotli and gzip codecs"
+keywords = ["http", "compression", "zstd", "brotli", "gzip"]
+categories = ["compression", "web-programming::http-client", "no-std"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std", "zstd", "br", "gzip"]
+std = ["alloc"]
+alloc = []
+zstd = ["dep:mzstd"]
+br = ["dep:brotli"]
+gzip = ["dep:flate2", "std"]
+deflate = ["dep:flate2", "std"]
+
+[lints]
+workspace = true
+
+[dependencies]
+brotli = { version = "9.1.6", default-features = false, optional = true }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"], optional = true }
+mzstd = { version = "0.2.19", default-features = false, features = ["compression", "decompression", "no_std"], optional = true }
+thiserror = { version = "2", default-features = false }

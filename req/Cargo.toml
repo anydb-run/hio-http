@@ -1,0 +1,151 @@
+
+[package]
+version = "0.2.3"
+readme = "README.md"
+name = "hio_req"
+description = "Thread-local HTTP client for hio: 24-byte inline authority, lock-free per-core connection pool, HTTP/1.1 and HTTP/2 framing, TLS and DNS integration"
+keywords = ["http", "client", "h2", "connection-pool", "async"]
+categories = [
+  "network-programming",
+  "asynchronous",
+  "web-programming::http-client"
+]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["compress"]
+compress = ["dep:hio_compress"]
+json = ["dep:sonic-rs"]
+tls = [
+  "dep:hio_tls",
+  "dep:rustls",
+  "dep:rustls-graviola-quic",
+  "dep:webpki-roots"
+]
+
+[dependencies]
+ihash = "0.3.0"
+itoa = "1"
+smallvec = "1.16.7"
+thiserror = "2.0.21"
+
+[dependencies.hio_compress]
+version = "0.2.2"
+path = "../compress"
+optional = true
+
+[dependencies.rustls]
+version = "0.23.49"
+default-features = false
+features = ["std", "tls12"]
+optional = true
+
+[dependencies.rustls-graviola-quic]
+version = "0.4.9"
+optional = true
+
+[dependencies.hio_h2]
+version = "0.2.3"
+path = "../h2"
+
+[dependencies.hio_http_base]
+version = "0.2.3"
+path = "../http_base"
+
+[dependencies.hio_http1]
+version = "0.2.0"
+path = "../http1"
+
+[dependencies.webpki-roots]
+version = "1.0.12"
+optional = true
+
+[dependencies.sonic-rs]
+version = "0.5.12"
+optional = true
+
+[dependencies.hio_fs]
+path = "../../driver/fs"
+version = "0.2.3"
+
+[dependencies.hio_trait]
+path = "../../core/trait"
+version = "0.2.2"
+features = ["std"]
+
+[dependencies.hio_buf]
+path = "../../core/buf"
+version = "0.2.4"
+
+[dependencies.hio_exec]
+path = "../../core/exec"
+version = "0.2.4"
+
+[dependencies.hio_net]
+path = "../../net/net"
+version = "0.2.0"
+
+[dependencies.hio_tcp]
+path = "../../net/tcp"
+version = "0.2.1"
+
+[dependencies.hio_dns]
+path = "../../net/dns"
+version = "0.2.2"
+features = ["tcp"]
+
+[dependencies.hio_tls]
+path = "../../tls/tls"
+optional = true
+version = "0.2.0"
+
+[lints]
+workspace = true
+
+[dev-dependencies.hio_mock]
+path = "../../core/mock"
+version = "0.2.1"
+
+[dev-dependencies.hio_fixture]
+version = "0.1.0"
+path = "../../core/test/fixture"
+
+[dev-dependencies.serde]
+version = "1.0.230"
+features = ["derive"]
+
+[dev-dependencies.hio_test_support]
+path = "../../core/test/test_support"
+version = "0.1.0"
+
+[dev-dependencies.hio_http1]
+path = "../http1"
+version = "0.2.0"
+
+[dev-dependencies.hio_http_base]
+path = "../http_base"
+version = "0.2.2"
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_linux]
+path = "../../driver/linux"
+version = "0.2.1"
+features = ["tcp", "udp", "fs", "ktls"]
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
+path = "../../driver/mac"
+version = "0.2.2"
+features = ["tcp", "udp", "fs"]

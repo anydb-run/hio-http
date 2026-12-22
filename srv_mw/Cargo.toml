@@ -1,0 +1,82 @@
+
+[package]
+name = "hio_srv_mw"
+version = "0.2.0"
+readme = "README.md"
+description = "Generic HTTP middleware for hio_srv: trusted client IP, CORS, body limit and request timing without RPC dependencies"
+keywords = ["http", "middleware", "cors", "real-ip", "body-limit"]
+categories = ["network-programming", "web-programming::http-server"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+itoa = "1.0.19"
+
+[dependencies.log]
+version = "0.4.35"
+features = ["kv"]
+
+[dependencies.hio_http1]
+version = "0.2.0"
+path = "../http1"
+
+[dependencies.hio_http_base]
+version = "0.2.3"
+path = "../http_base"
+
+[dependencies.hio_srv]
+version = "0.2.3"
+path = "../srv"
+
+[dev-dependencies.hio]
+workspace = true
+features = ["tcp", "signal"]
+
+[dev-dependencies.hio_buf]
+path = "../../core/buf"
+version = "0.2.2"
+
+[dev-dependencies.hio_exec]
+path = "../../core/exec"
+version = "0.2.3"
+
+[dev-dependencies.hio_mock]
+path = "../../core/mock"
+version = "0.2.1"
+
+[dev-dependencies.hio_net]
+path = "../../net/net"
+version = "0.2.0"
+
+[dev-dependencies.hio_signal]
+path = "../../driver/signal"
+version = "0.2.0"
+
+[dev-dependencies.hio_tcp]
+path = "../../net/tcp"
+version = "0.2.1"
+
+[dev-dependencies.hio_test_http]
+path = "../test/test_http"
+version = "0.1.0"
+
+[dev-dependencies.hio_trait]
+path = "../../core/trait"
+features = ["std"]
+version = "0.2.1"

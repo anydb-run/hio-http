@@ -1,0 +1,88 @@
+
+[package]
+name = "hio_h3"
+version = "0.2.3"
+readme = "README.md"
+description = "HTTP/3 and QPACK for hio: RFC 9114 frames and streams, RFC 9204 static and dynamic compression, server and client request handling over hio_quic"
+keywords = ["http3", "qpack", "quic", "web", "protocol"]
+categories = ["network-programming", "web-programming"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+
+[lints]
+workspace = true
+
+[dependencies]
+ihash = "0.3.0"
+itoa = "1.0.19"
+smallvec = "1.16.7"
+thiserror = "2.0.21"
+
+[dependencies.hio_quic]
+version = "0.2.3"
+path = "../../rpc/quic"
+
+[dependencies.hio_buf]
+version = "0.2.4"
+path = "../../core/buf"
+
+[dependencies.hio_http_base]
+version = "0.2.3"
+path = "../http_base"
+
+[dependencies.hio_exec]
+version = "0.2.4"
+path = "../../core/exec"
+
+[dependencies.hio_sync]
+version = "0.2.2"
+path = "../../core/sync"
+
+[dev-dependencies]
+rustls-graviola-quic = "0.4.9"
+
+[dev-dependencies.hio_quic_dcid]
+path = "../../rpc/quic_dcid"
+version = "0.1.1"
+
+[dev-dependencies.hio_quic]
+path = "../../rpc/quic"
+features = ["test-support"]
+version = "0.2.2"
+
+[dev-dependencies.rustls]
+version = "0.23.49"
+default-features = false
+features = ["std"]
+
+[dev-dependencies.hio]
+workspace = true
+features = ["udp", "signal"]
+
+[dev-dependencies.hio_signal]
+version = "0.2.0"
+path = "../../driver/signal"
+
+[dev-dependencies.hio_udp]
+version = "0.2.0"
+path = "../../net/udp"
+
+[dev-dependencies.hio_fixture]
+version = "0.1.0"
+path = "../../core/test/fixture"

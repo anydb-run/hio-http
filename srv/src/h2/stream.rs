@@ -1,0 +1,375 @@
+//! Response writing: buffered, streaming and deferred heads over one stream.
+
+use std::rc::Rc;
+
+use hio_buf::LocalBuf;
+use hio_exec::{Either, select};
+use hio_h2::{
+  frame::{CODE_INTERNAL, FRAME_RST_STREAM},
+  mux::send::{SendEnd, send_body},
+};
+#[cfg(feature = "compress")]
+use hio_sync::mpsc::Receiver;
+
+use super::{
+  conn::{Shared, StreamSlot},
+  head::encode_response,
+};
+#[cfg(feature = "compress")]
+use crate::compress::{StreamCoder, compress_body, concat_li, stream_coder};
+use crate::{
+  body::{StreamBody, StreamDoneGuard, StreamOutcome, buffer_until_release},
+  http::{HeaderLi, RespCompress, StatusCode, clamp_status},
+  response::{Body, Response},
+};
+
+/// `DATA` frames one stream queues before yielding the write path.
+///
+/// A buffered body larger than the connection window would otherwise fill the
+/// outbound queue in one poll and starve every stream that waits for the same
+/// connection credit.
+const DATA_FAIR_CNT: usize = 4;
+
+/// Writes one response over one HTTP/2 stream.
+pub(super) async fn write_response(
+  shared: &Rc<Shared>,
+  slot: &Rc<StreamSlot>,
+  resp: Response,
+  is_head: bool,
+  comp: RespCompress,
+) {
+  #[cfg(feature = "compress")]
+  let comp = resp.compress_override().unwrap_or(comp);
+  let (status, mut header_li, body, no_compress) = resp.into_head_body();
+  let status = clamp_status(status);
+  let comp = comp.with_no_compress(no_compress);
+  match body {
+    Body::Empty => buffered(shared, slot, status, header_li, None, is_head).await,
+    Body::Buf(buf) => {
+      #[cfg(feature = "compress")]
+      let buf = if is_head || status.is_bodyless() {
+        buf
+      } else {
+        compress_body(status, is_head, &mut header_li, buf, comp)
+      };
+      buffered(shared, slot, status, header_li, Some(buf), is_head).await
+    }
+    Body::Stream(body) => {
+      streaming(
+        shared,
+        slot,
+        StreamSpec {
+          status,
+          header_li,
+          is_head,
+        },
+        body,
+        comp,
+      )
+      .await
+    }
+  }
+  finish_stream(shared, slot);
+}
+
+/// Writes a response whose body is already complete.
+async fn buffered(
+  shared: &Rc<Shared>,
+  slot: &Rc<StreamSlot>,
+  status: StatusCode,
+  header_li: HeaderLi,
+  body: Option<LocalBuf>,
+  is_head: bool,
+) {
+  let bodyless = is_head || status.is_bodyless();
+  let (content_len, payload) = match body {
+    None => (Some(0), None),
+    Some(buf) => (Some(buf.len() as u64), Some(buf)),
+  };
+  let end = bodyless || payload.as_ref().is_none_or(LocalBuf::is_empty);
+  if !queue_head(shared, slot, status, &header_li, content_len, end) {
+    return;
+  }
+  if !end && let Some(payload) = payload {
+    send_data(shared, slot, payload, true).await;
+  }
+}
+
+/// Response facts of one streaming body.
+struct StreamSpec {
+  /// Response status.
+  status: StatusCode,
+  /// Response fields.
+  header_li: HeaderLi,
+  /// Whether the request method was `HEAD`.
+  is_head: bool,
+}
+
+/// Writes a streaming response, honoring a deferred head barrier.
+async fn streaming(
+  shared: &Rc<Shared>,
+  slot: &Rc<StreamSlot>,
+  spec: StreamSpec,
+  body: StreamBody,
+  comp: RespCompress,
+) {
+  let StreamSpec {
+    mut status,
+    mut header_li,
+    is_head,
+  } = spec;
+  let StreamBody {
+    mut rx,
+    head: deferred,
+    deferred: is_deferred,
+    close_guard: _close_guard,
+    done_hook,
+  } = body;
+  let mut done_guard = StreamDoneGuard::new(done_hook, status);
+  let mut pending: Vec<LocalBuf> = Vec::new();
+  if is_deferred {
+    // Chunks sent before the release are buffered by the shared helper, which
+    // drains until the head is released or the last sender drops and also wakes
+    // when the stream is aborted.
+    let ok = buffer_until_release(&deferred, &mut rx, &mut pending, async || {
+      let seen = slot.gate.ver();
+      if slot.extra.aborted.get() {
+        return;
+      }
+      slot.gate.wait(seen).await;
+    })
+    .await;
+    if !ok {
+      done_guard.finish(StreamOutcome::Aborted);
+      return;
+    }
+    deferred.apply(&mut status, &mut header_li);
+    status = clamp_status(status);
+    done_guard.set_status(status);
+    // With every sender gone the complete body is buffered: send it as one
+    // `DATA` frame with an exact `content-length` instead of a stream.
+    #[cfg(feature = "compress")]
+    if deferred.tx_cnt() == 0 {
+      while let Ok(chunk) = rx.try_recv() {
+        pending.push(chunk);
+      }
+      let bodyless = is_head || status.is_bodyless();
+      let merged = concat_li(&pending);
+      let payload = if bodyless {
+        merged
+      } else {
+        compress_body(status, is_head, &mut header_li, merged, comp)
+      };
+      let len = payload.len() as u64;
+      let ok = queue_head(shared, slot, status, &header_li, Some(len), bodyless)
+        && (bodyless || send_data(shared, slot, payload, true).await);
+      if ok {
+        if !bodyless {
+          done_guard.add_byte(len as usize);
+        }
+        done_guard.finish(StreamOutcome::Completed);
+      } else {
+        done_guard.finish(StreamOutcome::Aborted);
+      }
+      return;
+    }
+  }
+  let bodyless = is_head || status.is_bodyless();
+  #[cfg(feature = "compress")]
+  let mut coder = stream_coder(status, is_head, &mut header_li, comp);
+  #[cfg(not(feature = "compress"))]
+  let _ = comp;
+  if !queue_head(shared, slot, status, &header_li, None, bodyless) {
+    done_guard.finish(StreamOutcome::Aborted);
+    return;
+  }
+  if bodyless {
+    done_guard.finish(StreamOutcome::Completed);
+    return;
+  }
+  #[cfg(feature = "compress")]
+  if let Some(coder) = coder.as_mut() {
+    if stream_compressed(shared, slot, coder, &mut pending, &mut rx, &mut done_guard).await {
+      done_guard.finish(StreamOutcome::Completed);
+    } else {
+      done_guard.finish(StreamOutcome::Aborted);
+    }
+    return;
+  }
+  for data in pending.drain(..) {
+    if data.is_empty() {
+      continue;
+    }
+    let len = data.len();
+    if !send_data(shared, slot, data, false).await {
+      done_guard.finish(StreamOutcome::Aborted);
+      return;
+    }
+    done_guard.add_byte(len);
+  }
+  loop {
+    if slot.extra.aborted.get() {
+      done_guard.finish(StreamOutcome::Aborted);
+      return;
+    }
+    let seen = slot.gate.ver();
+    match select(slot.gate.wait(seen), rx.recv()).await {
+      Either::Left(()) => {}
+      Either::Right(Some(data)) => {
+        if data.is_empty() {
+          continue;
+        }
+        let len = data.len();
+        if !send_data(shared, slot, data, false).await {
+          done_guard.finish(StreamOutcome::Aborted);
+          return;
+        }
+        done_guard.add_byte(len);
+      }
+      Either::Right(None) => break,
+    }
+  }
+  let outcome = if !slot.extra.aborted.get() && send_data(shared, slot, LocalBuf::new(), true).await
+  {
+    StreamOutcome::Completed
+  } else {
+    StreamOutcome::Aborted
+  };
+  done_guard.finish(outcome);
+}
+
+/// Drains the channel after every chunk, sync-flushes and writes the result.
+#[cfg(feature = "compress")]
+async fn stream_compressed(
+  shared: &Rc<Shared>,
+  slot: &Rc<StreamSlot>,
+  coder: &mut StreamCoder,
+  pending: &mut Vec<LocalBuf>,
+  rx: &mut Receiver<LocalBuf>,
+  done_guard: &mut StreamDoneGuard,
+) -> bool {
+  for data in pending.drain(..) {
+    if !data.is_empty() && coder.push(data.as_slice()).is_err() {
+      return false;
+    }
+  }
+  if !flush_coder(shared, slot, coder, done_guard).await {
+    return false;
+  }
+  loop {
+    if slot.extra.aborted.get() {
+      return false;
+    }
+    let seen = slot.gate.ver();
+    match select(slot.gate.wait(seen), rx.recv()).await {
+      Either::Left(()) => {}
+      Either::Right(Some(data)) => {
+        if !data.is_empty() && coder.push(data.as_slice()).is_err() {
+          return false;
+        }
+        if coder.drain_ready(rx).is_err() {
+          return false;
+        }
+        if !flush_coder(shared, slot, coder, done_guard).await {
+          return false;
+        }
+      }
+      Either::Right(None) => break,
+    }
+  }
+  let Ok(tail) = coder.finish() else {
+    return false;
+  };
+  if !tail.is_empty() {
+    let len = tail.len();
+    if !send_data(shared, slot, tail, false).await {
+      return false;
+    }
+    done_guard.add_byte(len);
+  }
+  !slot.extra.aborted.get() && send_data(shared, slot, LocalBuf::new(), true).await
+}
+
+/// Sync-flushes the encoder and sends whatever became ready.
+#[cfg(feature = "compress")]
+async fn flush_coder(
+  shared: &Rc<Shared>,
+  slot: &Rc<StreamSlot>,
+  coder: &mut StreamCoder,
+  done_guard: &mut StreamDoneGuard,
+) -> bool {
+  let Ok(out) = coder.flush() else {
+    return false;
+  };
+  let Some(out) = out else {
+    return true;
+  };
+  let len = out.len();
+  if !send_data(shared, slot, out, false).await {
+    return false;
+  }
+  done_guard.add_byte(len);
+  true
+}
+
+/// Queues one header block, splitting it across `CONTINUATION` frames.
+fn queue_head(
+  shared: &Rc<Shared>,
+  slot: &Rc<StreamSlot>,
+  status: StatusCode,
+  header_li: &HeaderLi,
+  content_len: Option<u64>,
+  end_stream: bool,
+) -> bool {
+  let mut st = shared.state.borrow_mut();
+  if st.closed || slot.extra.aborted.get() {
+    return false;
+  }
+  let peer_max_head = st.peer_max_head;
+  let Some(block) = encode_response(
+    &mut st.encoder,
+    status,
+    header_li,
+    content_len,
+    peer_max_head,
+  ) else {
+    // The head exceeds the peer's advertised limit, so the block was never
+    // encoded; reset the stream instead of sending fields it would reject.
+    st.out
+      .push_frame(FRAME_RST_STREAM, 0, slot.id, &CODE_INTERNAL.to_be_bytes());
+    slot.extra.abort();
+    drop(st);
+    shared.write_gate.bump();
+    return false;
+  };
+  let max = st.peer_max_frame;
+  st.out.push_head(slot.id, &block, end_stream, max);
+  drop(st);
+  shared.write_gate.bump();
+  true
+}
+
+/// Sends `data` as `DATA` frames, waiting for peer flow-control credit.
+async fn send_data(
+  shared: &Rc<Shared>,
+  slot: &Rc<StreamSlot>,
+  data: LocalBuf,
+  end_stream: bool,
+) -> bool {
+  if data.is_empty() && !end_stream {
+    return true;
+  }
+  matches!(
+    send_body(&**shared, slot, &data, 0, end_stream, DATA_FAIR_CNT).await,
+    Ok(SendEnd::Done)
+  )
+}
+
+/// Marks the local side finished and retires the stream from the map.
+fn finish_stream(shared: &Rc<Shared>, slot: &Rc<StreamSlot>) {
+  slot.local_end.set(true);
+  let mut st = shared.state.borrow_mut();
+  st.remove_slot(slot);
+  drop(st);
+  shared.drain_gate.bump();
+}

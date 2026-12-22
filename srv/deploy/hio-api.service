@@ -1,0 +1,41 @@
+[Unit]
+Description=hio HTTP/1.1 API server
+Documentation=https://github.com/i18n-site/hio
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# notify-reload (systemd v253+): ExecReload starts a second instance, and
+# systemd waits for its READY=1 before stopping the first one. The service
+# answers ExecReload with RELOADING=1 + MONOTONIC_USEC, then READY=1.
+# On older systemd use Type=notify and drive the handover from the binary.
+Type=notify-reload
+NotifyAccess=all
+# The binary must keep NOTIFY_SOCKET available for READY/RELOADING/STOPPING
+# reports and for the UDS control channel used by the listener handover.
+Environment=HIO_RESTART_CTRL=/run/hio/api.ctl
+ExecStart=/usr/local/bin/hio-api --config /etc/hio/api.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=200ms
+# Give the draining generation time to finish in-flight requests before the
+# final SIGKILL. Keep this above the server's drain timeout.
+TimeoutStopSec=30
+KillSignal=SIGTERM
+# CAP_BPF and CAP_NET_ADMIN enable the SK_REUSEPORT fast path; the service
+# falls back to SCM_RIGHTS listener handover when they are unavailable.
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+LimitNOFILE=1048576
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# Keep the control socket and its directory across the restart, so the new
+# instance can reach the old one before the old one exits.
+RuntimeDirectory=hio
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/run/hio
+
+[Install]
+WantedBy=multi-user.target

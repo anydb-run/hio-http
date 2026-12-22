@@ -1,0 +1,33 @@
+
+[package]
+name = "hio_http_base"
+version = "0.2.3"
+description = "Shared HTTP byte grammar for hio: RFC 9110 tokens, RFC 7541 Huffman coding and HTTP/2 pseudo-header scanning"
+keywords = ["http", "huffman", "grammar", "header", "network-protocol"]
+categories = ["network-programming", "web-programming"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[lints]
+workspace = true
+
+[dependencies.fearless_simd]
+version = "1.4.0"
+# The scalar fallback keeps the dispatch table total and lets Miri skip the
+# uninstrumented intrinsics.
+features = ["force_support_fallback"]
+
+[dependencies.hio_buf]
+path = "../../core/buf"
+version = "0.2.4"
