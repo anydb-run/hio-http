@@ -71,13 +71,28 @@ version = "0.23.49"
 default-features = false
 features = ["std"]
 
-[dev-dependencies.hio]
-workspace = true
-features = ["udp", "signal"]
+[dev-dependencies.hio_net]
+version = "0.2.0"
+path = "../../net/net"
+
+[dev-dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]
 
 [dev-dependencies.hio_signal]
 version = "0.2.0"
 path = "../../driver/signal"
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_linux]
+path = "../../driver/linux"
+version = "0.2.2"
+features = ["udp"]
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
+path = "../../driver/mac"
+version = "0.2.3"
+features = ["udp"]
 
 [dev-dependencies.hio_udp]
 version = "0.2.0"

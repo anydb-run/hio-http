@@ -230,37 +230,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hio"
-version = "0.2.4"
-dependencies = [
- "hio_bare",
- "hio_buf",
- "hio_dns",
- "hio_exec",
- "hio_fs",
- "hio_linux",
- "hio_linux_sys",
- "hio_mac",
- "hio_macro",
- "hio_net",
- "hio_signal",
- "hio_slab",
- "hio_tcp",
- "hio_trait",
- "hio_udp",
- "hio_uds",
- "hio_win",
-]
-
-[[package]]
-name = "hio_bare"
-version = "0.2.1"
-dependencies = [
- "hio_slab",
- "hio_trait",
-]
-
-[[package]]
 name = "hio_buf"
 version = "0.2.4"
 dependencies = [
@@ -366,15 +335,18 @@ dependencies = [
 name = "hio_h3"
 version = "0.2.3"
 dependencies = [
- "hio",
  "hio_buf",
  "hio_exec",
  "hio_fixture",
  "hio_http_base",
+ "hio_linux",
+ "hio_mac",
+ "hio_net",
  "hio_quic",
  "hio_quic_dcid",
  "hio_signal",
  "hio_sync",
+ "hio_trait",
  "hio_udp",
  "ihash",
  "itoa",
@@ -442,10 +414,6 @@ dependencies = [
  "libc",
  "parking_lot",
 ]
-
-[[package]]
-name = "hio_macro"
-version = "0.2.0"
 
 [[package]]
 name = "hio_mock"
@@ -598,7 +566,6 @@ dependencies = [
 name = "hio_srv"
 version = "0.2.3"
 dependencies = [
- "hio",
  "hio_buf",
  "hio_compress",
  "hio_dns",
@@ -608,6 +575,8 @@ dependencies = [
  "hio_h3",
  "hio_http1",
  "hio_http_base",
+ "hio_linux",
+ "hio_mac",
  "hio_mock",
  "hio_net",
  "hio_quic",
@@ -635,11 +604,12 @@ dependencies = [
 name = "hio_srv_mw"
 version = "0.2.0"
 dependencies = [
- "hio",
  "hio_buf",
  "hio_exec",
  "hio_http1",
  "hio_http_base",
+ "hio_linux",
+ "hio_mac",
  "hio_mock",
  "hio_net",
  "hio_signal",
@@ -731,19 +701,6 @@ dependencies = [
  "hio_slab",
  "hio_trait",
  "libc",
-]
-
-[[package]]
-name = "hio_win"
-version = "0.2.2"
-dependencies = [
- "hio_buf",
- "hio_queue",
- "hio_slab",
- "hio_trait",
- "ihash",
- "parking_lot",
- "windows-sys 0.101.0",
 ]
 
 [[package]]

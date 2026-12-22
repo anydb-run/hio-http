@@ -9,14 +9,24 @@
 //! [`Server::on`] and [`Server::with_listener`] entry points.
 //!
 //! ```no_run
-//! use hio::{Runtime, rt::current_net_core};
-//! use hio_srv::{Response, Router, Server};
+//! use std::rc::Rc;
 //!
-//! fn main() -> hio::IoResult<()> {
-//!   Runtime::new()?.block_on(async {
+//! use hio_exec::Executor;
+//! #[cfg(target_os = "linux")]
+//! use hio_linux::LinuxDriver as PlatDriver;
+//! #[cfg(target_os = "macos")]
+//! use hio_mac::MacDriver as PlatDriver;
+//! use hio_net::NetCore;
+//! use hio_srv::{Response, Router, Server};
+//! use hio_trait::{DriverCfg, IoResult};
+//!
+//! fn main() -> IoResult<()> {
+//!   let (driver, _wake) = PlatDriver::new(&DriverCfg::new())?;
+//!   let core = NetCore::new(Rc::clone(&driver));
+//!   Executor::new(driver).block_on(async {
 //!     let app = Router::new()
 //!       .get("/health", || async { Response::ok("ok") });
-//!     Server::on(current_net_core(), "0.0.0.0:8080")?.serve(app).await
+//!     Server::on(core, "0.0.0.0:8080")?.serve(app).await
 //!   })
 //! }
 //! ```

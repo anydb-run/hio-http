@@ -1,30 +1,79 @@
 //! HTTP/3 request, streaming, cancellation and GOAWAY over real loopback UDP.
 
 use std::{
-  cell::Cell,
+  cell::{Cell, RefCell},
+  future::Future,
   net::SocketAddr,
   rc::Rc,
   sync::Arc,
   time::{Duration, Instant},
 };
 
-use hio::{
-  Runtime,
-  rt::{PlatDriver, current_net_core},
-  spawn_local,
-};
 use hio_buf::LocalBuf;
-use hio_exec::{join, sleep, timeout};
+use hio_exec::{Executor, join, sleep, spawn_local, timeout};
 use hio_h3::{
   CANCEL_PUSH, DATA, Error as H3Error, GOAWAY, H3ClientConn, H3ConnCfg, H3ServerConn, HEADERS,
   HeaderField, MAX_PUSH_ID, PUSH_PROMISE, RequestHead, ResponseHead, SETTINGS, code,
 };
+#[cfg(target_os = "linux")]
+use hio_linux::{LinuxDriver as PlatDriver, LinuxWake as PlatWake};
+#[cfg(target_os = "macos")]
+use hio_mac::{MacDriver as PlatDriver, MacWake as PlatWake};
+use hio_net::NetCore;
 use hio_quic::{
   ClientCfg, Endpoint, EndpointCfg, Error as QuicError, ServerCfg, crypto::provider, varint,
 };
 use hio_quic_dcid::DcidRoute;
 use hio_signal::ShutdownFlag;
+use hio_trait::{DriverCfg, IoResult};
 use hio_udp::UdpSock;
+
+thread_local! {
+  static CURRENT_NET: RefCell<Option<NetCore<PlatDriver>>> = const { RefCell::new(None) };
+}
+
+struct NetGuard(Option<NetCore<PlatDriver>>);
+
+impl Drop for NetGuard {
+  fn drop(&mut self) {
+    let prev = self.0.take();
+    CURRENT_NET.with(|slot| {
+      *slot.borrow_mut() = prev;
+    });
+  }
+}
+
+struct Runtime {
+  driver: Rc<PlatDriver>,
+  _wake: PlatWake,
+}
+
+impl Runtime {
+  fn new() -> IoResult<Self> {
+    let (driver, wake) = PlatDriver::new(&DriverCfg::new())?;
+    Ok(Self {
+      driver,
+      _wake: wake,
+    })
+  }
+
+  fn block_on<F: Future>(&self, fut: F) -> F::Output {
+    let core = NetCore::new(Rc::clone(&self.driver));
+    let prev = CURRENT_NET.with(|slot| slot.borrow_mut().replace(core));
+    let _guard = NetGuard(prev);
+    Executor::new(Rc::clone(&self.driver)).block_on(fut)
+  }
+}
+
+fn current_net_core() -> NetCore<PlatDriver> {
+  CURRENT_NET.with(|slot| {
+    slot
+      .borrow()
+      .as_ref()
+      .expect("current_net_core called outside Runtime::block_on")
+      .clone()
+  })
+}
 use itoa::Buffer;
 use rustls::{
   ClientConfig, RootCertStore, ServerConfig,

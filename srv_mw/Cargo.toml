@@ -44,13 +44,19 @@ path = "../http_base"
 version = "0.2.3"
 path = "../srv"
 
-[dev-dependencies.hio]
-workspace = true
-features = ["tcp", "signal"]
-
 [dev-dependencies.hio_buf]
 path = "../../core/buf"
 version = "0.2.2"
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_linux]
+path = "../../driver/linux"
+version = "0.2.2"
+features = ["tcp", "signal"]
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
+path = "../../driver/mac"
+version = "0.2.3"
+features = ["tcp", "signal"]
 
 [dev-dependencies.hio_exec]
 path = "../../core/exec"

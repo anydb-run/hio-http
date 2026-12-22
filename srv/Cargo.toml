@@ -143,15 +143,19 @@ version = "0.23.49"
 default-features = false
 features = ["std", "tls12"]
 
-[dev-dependencies.hio]
-version = "0.2.3"
-path = "../.."
-default-features = false
-features = ["tcp", "udp", "uds", "signal", "fs", "epoll", "uring"]
-
 [dev-dependencies.hio_dns]
 path = "../../net/dns"
 version = "0.2.0"
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_linux]
+path = "../../driver/linux"
+version = "0.2.2"
+features = ["tcp", "udp", "uds", "signal", "fs"]
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
+path = "../../driver/mac"
+version = "0.2.3"
+features = ["tcp", "udp", "uds", "signal", "fs"]
 
 [dev-dependencies.hio_mock]
 path = "../../core/mock"
