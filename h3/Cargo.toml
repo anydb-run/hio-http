@@ -29,7 +29,7 @@ default = []
 workspace = true
 
 [dependencies]
-ihash = "0.3.0"
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
 itoa = "1.0.19"
 smallvec = "1.16.7"
 thiserror = "2.0.21"

@@ -23,7 +23,7 @@ workspace = true
 all-features = true
 
 [dependencies]
-ihash = "0.3.0"
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
 smallvec = "1.16.7"
 
 [dependencies.hio_buf]
