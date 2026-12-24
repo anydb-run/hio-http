@@ -400,8 +400,9 @@ impl<D: TcpDriver> Server<D> {
     #[cfg(feature = "tls")]
     let tls = self.tls;
     let driver = listener.net_core().driver_rc().clone();
-    let watch = arm_signals.then(|| {
-      let flag = flag.clone().expect("arm_signals requires a shutdown flag");
+    let armed_flag = arm_signals.then_some(()).and(flag.as_ref());
+    let watch = armed_flag.map(|flag| {
+      let flag = flag.clone();
       let notify = Rc::clone(&notify);
       hio_signal::watch_shutdown_with(driver, move |kind| {
         flag.set_kind(kind);
@@ -416,8 +417,8 @@ impl<D: TcpDriver> Server<D> {
     // `ShutdownFlag` exposes no wake handle, so exactly one server-wide task
     // polls it and broadcasts the stop to every idle connection. Per-connection
     // waiters only subscribe to that broadcast.
-    let poller = arm_signals.then(|| {
-      let flag = flag.clone().expect("arm_signals requires a shutdown flag");
+    let poller = armed_flag.map(|flag| {
+      let flag = flag.clone();
       let notify = Rc::clone(&notify);
       spawn_local(async move {
         loop {
