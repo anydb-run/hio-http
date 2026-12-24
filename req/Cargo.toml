@@ -27,7 +27,7 @@ workspace = true
 all-features = true
 
 [features]
-default = ["compress"]
+default = ["compress", "tls"]
 compress = ["dep:hio_compress"]
 json = ["dep:sonic-rs"]
 tls = [
