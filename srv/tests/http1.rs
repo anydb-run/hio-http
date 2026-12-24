@@ -1195,3 +1195,24 @@ fn body_timeout_survives_progress_and_frees_server_capacity() {
     assert_eq!(next.recv_response().await.status, 200);
   });
 }
+
+#[test]
+fn idle_server_arms_no_shutdown_poll_timer_and_wakes_immediately_on_cross_thread_set() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let (listener, _addr) = listen(&driver);
+  let flag = ShutdownFlag::new();
+  let app = Router::new().get("/", || async { Response::ok("ok") });
+  let srv = Server::with_listener(listener)
+    .cfg(SrvCfg::new().with_drain_timeout(Duration::from_millis(20)))
+    .with_shutdown_flag(flag.clone());
+  let task = exec.spawn(async move { srv.serve(app).await });
+  let step = exec.poll_step(64).expect("poll_step");
+  assert_eq!(step.next_user_deadline_ns, None);
+
+  let setter = exec.spawn_blocking(move || {
+    flag.set();
+  });
+  exec.block_on(task).expect("server task").expect("serve");
+  exec.block_on(setter).expect("setter task");
+}

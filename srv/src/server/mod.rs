@@ -11,7 +11,7 @@ mod conn;
 use core::{net::SocketAddr, pin::pin, time::Duration};
 use std::rc::Rc;
 
-use hio_exec::{Either, select, sleep, spawn_local, timeout};
+use hio_exec::{Either, select, spawn_local, timeout};
 use hio_net::{NetCore, ToSockAddr};
 use hio_signal::ShutdownFlag;
 use hio_sync::{Gate, GateGuardOwned, Notify};
@@ -47,8 +47,6 @@ pub const DEFAULT_MAX_STREAM_LIMIT: u32 = 128;
 pub const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Log target for connection-level timeouts and framing diagnostics.
 pub(crate) const CONN_TARGET: &str = "hio_srv::conn";
-/// Period of the manual shutdown-latch check.
-const FLAG_POLL: Duration = Duration::from_millis(50);
 
 /// Server tuning.
 #[derive(Debug, Clone, Copy)]
@@ -410,30 +408,9 @@ impl<D: TcpDriver> Server<D> {
       })
     });
 
-    // One latch future lives for the whole accept loop: recreating it per
-    // accept would restart the 50 ms poll timer and cancel a pending signal
-    // wake every time a connection arrives.
+    // One latch future lives for the whole accept loop so a pending signal or
+    // manual shutdown wake is never cancelled when a connection arrives.
     let mut shutdown = pin!(wait_shutdown(flag.clone(), Rc::clone(&notify)));
-    // `ShutdownFlag` exposes no wake handle, so exactly one server-wide task
-    // polls it and broadcasts the stop to every idle connection. Per-connection
-    // waiters only subscribe to that broadcast.
-    let poller = armed_flag.map(|flag| {
-      let flag = flag.clone();
-      let notify = Rc::clone(&notify);
-      spawn_local(async move {
-        loop {
-          match select(notify.notified(), sleep(FLAG_POLL)).await {
-            Either::Left(()) => break,
-            Either::Right(()) => {
-              if flag.hit() {
-                notify.notify_waiter_li();
-                break;
-              }
-            }
-          }
-        }
-      })
-    });
     let accept = loop {
       if flag.as_ref().is_some_and(|flag| flag.hit()) {
         break Ok(());
@@ -492,23 +469,17 @@ impl<D: TcpDriver> Server<D> {
     if let Some(Ok(watch)) = watch {
       watch.abort();
     }
-    if let Some(poller) = poller {
-      poller.abort();
-    }
     let _ = timeout(cfg.drain_timeout, gate.close()).await;
     accept
   }
 }
 
-/// Resolves when the latch is hit or the server broadcasts a stop.
-///
-/// The single server-wide poller in [`Server::serve_shared`] owns the 50 ms
-/// latch check and turns a manual [`ShutdownFlag::set`] into one broadcast, so
-/// every waiter here just subscribes to that broadcast after re-checking the
-/// latch itself.
+/// Resolves when the latch is set or the server broadcasts a stop.
 pub(crate) async fn wait_shutdown(flag: Option<ShutdownFlag>, notify: Rc<Notify>) {
-  if flag.as_ref().is_some_and(ShutdownFlag::hit) {
-    return;
+  match flag {
+    Some(flag) => {
+      let _ = select(flag.wait(), notify.notified()).await;
+    }
+    None => notify.notified().await,
   }
-  notify.notified().await;
 }
