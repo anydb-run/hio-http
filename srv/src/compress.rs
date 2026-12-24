@@ -11,7 +11,7 @@
 
 use core::{
   cell::RefCell,
-  mem::take,
+  mem::{ManuallyDrop, take},
   ops::{Deref, DerefMut},
 };
 use std::borrow::Cow;
@@ -370,7 +370,7 @@ impl StreamCoder {
     let stream = take_stream(key)?;
     Some(Self {
       enc: StreamGuard {
-        stream: Some(stream),
+        stream: ManuallyDrop::new(stream),
         key,
       },
       out: Vec::new(),
@@ -439,8 +439,8 @@ fn take_out(out: &mut Vec<u8>) -> Option<LocalBuf> {
 
 /// Owns a pooled streaming encoder and returns it on drop.
 struct StreamGuard {
-  /// Encoder, or `None` once dropped.
-  stream: Option<BuiltinStream>,
+  /// Encoder returned to the pool on drop.
+  stream: ManuallyDrop<BuiltinStream>,
   /// Codec the encoder implements, the pool key.
   key: BuiltinCodec,
 }
@@ -450,23 +450,23 @@ impl Deref for StreamGuard {
 
   #[inline]
   fn deref(&self) -> &Self::Target {
-    self.stream.as_ref().expect("stream encoder present")
+    &self.stream
   }
 }
 
 impl DerefMut for StreamGuard {
   #[inline]
   fn deref_mut(&mut self) -> &mut Self::Target {
-    self.stream.as_mut().expect("stream encoder present")
+    &mut self.stream
   }
 }
 
 impl Drop for StreamGuard {
   fn drop(&mut self) {
-    if let Some(mut stream) = self.stream.take() {
-      StreamEncoder::reset(&mut stream);
-      put_stream(self.key, stream);
-    }
+    // SAFETY: `Drop` runs at most once and `self.stream` is never read again.
+    let mut stream = unsafe { ManuallyDrop::take(&mut self.stream) };
+    StreamEncoder::reset(&mut stream);
+    put_stream(self.key, stream);
   }
 }
 

@@ -1,0 +1,400 @@
+//! Per-connection HTTP/1.1, HTTP/2 upgrade, and TLS dispatch helpers.
+
+use core::net::SocketAddr;
+use std::rc::Rc;
+
+use hio_buf::{LocalBuf, LocalBufMut, WriteRentExt};
+use hio_exec::{Either, select, timeout};
+use hio_tcp::TcpStream;
+#[cfg(feature = "tls")]
+use hio_tls::TlsAcceptor;
+#[cfg(feature = "tls")]
+use hio_trait::AsKtlsFd;
+use hio_trait::{AsyncReadRent, AsyncWriteRent, AsyncWriteRentVec, TcpDriver};
+use itoa::Buffer;
+use log::{debug, warn};
+
+#[cfg(feature = "compress")]
+use crate::compress::decompress_request_body;
+#[cfg(feature = "h2")]
+use crate::h2::{H2Cfg, PrefixedIo, Probe, ServeCfg, probe_preface, serve};
+#[cfg(feature = "h2")]
+use crate::server::SrvCfg;
+use crate::{
+  ctx::{Ctx, PeerAddr},
+  error::{Result, SrvError},
+  h1::{BodyMode, H1Cfg, H1Conn, RequestHead},
+  http::{RespCompress, StatusCode, Version},
+  layer::Service,
+  server::{CONN_TARGET, ConnEnv, wait_shutdown},
+  write::{RespMeta, write_response},
+};
+
+/// Runs one accepted connection, optionally through a TLS handshake.
+#[cfg(feature = "tls")]
+pub(super) async fn serve_one<D, S, C>(
+  stream: TcpStream<D>,
+  peer: SocketAddr,
+  env: ConnEnv<S, C>,
+  tls: Option<TlsAcceptor>,
+) -> Result<()>
+where
+  D: TcpDriver,
+  D::Sock: AsKtlsFd,
+  S: 'static,
+  C: Service<S> + 'static,
+{
+  match tls {
+    Some(acceptor) => {
+      // A peer that stalls before its ClientHello is closed once the head
+      // budget elapses instead of parking the handshake and its drain guard
+      // forever.
+      let tls_stream = match timeout(env.cfg.head_timeout, acceptor.accept(stream)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => {
+          debug!(target: CONN_TARGET, "tls accept failed peer={peer}: {err}");
+          return Ok(());
+        }
+        Err(_) => {
+          warn!(
+            target: CONN_TARGET,
+            "tls handshake timeout peer={peer} budget_ms={}",
+            env.cfg.head_timeout.as_millis()
+          );
+          return Ok(());
+        }
+      };
+      #[cfg(feature = "h2")]
+      if tls_stream.alpn_protocol() == Some(b"h2".as_slice()) {
+        let (rx, tx) = tls_stream.into_split_with(|tcp| tcp.into_split());
+        return serve(
+          rx,
+          tx,
+          ServeCfg {
+            peer,
+            router: env.router,
+            cfg: h2cfg(&env.cfg),
+            flag: env.flag,
+            notify: env.notify,
+            prefaced: false,
+            alt_svc: env.alt_svc,
+          },
+        )
+        .await;
+      }
+      if tls_stream
+        .alpn_protocol()
+        .is_some_and(|proto| proto != b"http/1.1")
+      {
+        return Ok(());
+      }
+      handle_conn(tls_stream, peer, env).await
+    }
+    None => serve_plain(stream, peer, env).await,
+  }
+}
+
+/// Runs one accepted plain connection, probing for the HTTP/2 preface.
+#[cfg(all(not(feature = "tls"), feature = "h2"))]
+pub(super) async fn serve_one<D, S, C>(
+  stream: TcpStream<D>,
+  peer: SocketAddr,
+  env: ConnEnv<S, C>,
+) -> Result<()>
+where
+  D: TcpDriver,
+  S: 'static,
+  C: Service<S> + 'static,
+{
+  serve_plain(stream, peer, env).await
+}
+
+/// Runs one accepted plain connection without HTTP/2.
+#[cfg(all(not(feature = "tls"), not(feature = "h2")))]
+pub(super) async fn serve_one<D, S, C>(
+  stream: TcpStream<D>,
+  peer: SocketAddr,
+  env: ConnEnv<S, C>,
+) -> Result<()>
+where
+  D: TcpDriver,
+  C: Service<S>,
+{
+  serve_plain(stream, peer, env).await
+}
+
+/// Probes the first bytes of a plain connection for the HTTP/2 preface.
+#[cfg(feature = "h2")]
+async fn serve_plain<D, S, C>(
+  mut stream: TcpStream<D>,
+  peer: SocketAddr,
+  env: ConnEnv<S, C>,
+) -> Result<()>
+where
+  D: TcpDriver,
+  S: 'static,
+  C: Service<S> + 'static,
+{
+  let probe = match timeout(env.cfg.head_timeout, probe_preface(&mut stream)).await {
+    Ok(probe) => probe,
+    Err(_) => {
+      warn!(
+        target: CONN_TARGET,
+        "h2 preface probe timeout peer={peer} budget_ms={}",
+        env.cfg.head_timeout.as_millis()
+      );
+      return Ok(());
+    }
+  };
+  match probe {
+    Probe::H2 => {
+      let (rx, tx) = stream.into_split();
+      serve(
+        rx,
+        tx,
+        ServeCfg {
+          peer,
+          router: env.router,
+          cfg: h2cfg(&env.cfg),
+          flag: env.flag,
+          notify: env.notify,
+          prefaced: true,
+          alt_svc: env.alt_svc,
+        },
+      )
+      .await
+    }
+    Probe::H1(prefix) => handle_conn(PrefixedIo::new(stream, prefix), peer, env).await,
+    Probe::Eof => Ok(()),
+  }
+}
+
+/// Serves a plain connection without HTTP/2.
+#[cfg(not(feature = "h2"))]
+async fn serve_plain<D, S, C>(
+  stream: TcpStream<D>,
+  peer: SocketAddr,
+  env: ConnEnv<S, C>,
+) -> Result<()>
+where
+  D: TcpDriver,
+  C: Service<S>,
+{
+  handle_conn(stream, peer, env).await
+}
+
+/// Builds the HTTP/2 tuning from the server configuration.
+#[cfg(feature = "h2")]
+fn h2cfg(cfg: &SrvCfg) -> H2Cfg {
+  H2Cfg {
+    max_head_len: cfg.max_head_len,
+    max_header_cnt: cfg.max_header_cnt,
+    max_body_len: cfg.max_body_len,
+    max_stream: cfg.max_stream_limit,
+    drain_timeout: cfg.drain_timeout,
+    read_timeout: cfg.read_timeout,
+    head_timeout: cfg.head_timeout,
+    body_timeout: cfg.body_timeout,
+    #[cfg(feature = "compress")]
+    compress: cfg.compress,
+  }
+}
+
+/// Serves every request of one connection.
+async fn handle_conn<I, S, C>(io: I, peer: SocketAddr, env: ConnEnv<S, C>) -> Result<()>
+where
+  I: AsyncReadRent + AsyncWriteRentVec,
+  C: Service<S>,
+{
+  let h1 = H1Cfg::new()
+    .with_max_head_len(env.cfg.max_head_len)
+    .with_max_header_cnt(env.cfg.max_header_cnt);
+  let mut conn = H1Conn::with_cfg(io, h1);
+  conn.set_read_timeout(env.cfg.read_timeout);
+  conn.set_head_timeout(env.cfg.head_timeout);
+  // The first head is read even after the latch is hit: the connection was
+  // already accepted, so resetting it would lose a client request during a
+  // listener handover. Later heads honour the latch and close keep-alive.
+  let mut first_head = true;
+  loop {
+    if !first_head && env.flag.as_ref().is_some_and(|flag| flag.hit()) {
+      break;
+    }
+    let Some(head) = next_head(&mut conn, &env, !first_head, peer).await? else {
+      break;
+    };
+    first_head = false;
+    let version = head.version();
+    let Some(_guard) = env.router.enter() else {
+      respond_error(conn.io_mut(), StatusCode::SERVICE_UNAVAILABLE, version).await;
+      return Ok(());
+    };
+    if !apply_expect(conn.io_mut(), &head, version, env.cfg.max_body_len).await? {
+      return Ok(());
+    }
+    let is_head = head.method().is_head();
+    let req_keep = head.keep_alive();
+    let body = match timeout(env.cfg.body_timeout, conn.read_body(env.cfg.max_body_len))
+      .await
+      .unwrap_or(Err(SrvError::Timeout))
+    {
+      Ok(body) => body,
+      Err(err) => {
+        if matches!(err, SrvError::Timeout) {
+          warn!(target: CONN_TARGET, "h1 body timeout peer={peer}: {err}");
+        } else if SrvError::is_client_error(&err) {
+          warn!(target: CONN_TARGET, "h1 bad body peer={peer}: {err}");
+        } else {
+          debug!(target: CONN_TARGET, "h1 body read closed peer={peer}: {err}");
+        }
+        if SrvError::is_client_error(&err) {
+          respond_error(conn.io_mut(), err.status(), version).await;
+        }
+        return Ok(());
+      }
+    };
+    #[cfg(feature = "compress")]
+    let body = match decompress_request_body(&head, body, env.cfg.compress, env.cfg.max_body_len) {
+      Ok(body) => body,
+      Err(err) => {
+        warn!(target: CONN_TARGET, "h1 body decode peer={peer}: {err:?}");
+        respond_error(conn.io_mut(), err.status(), version).await;
+        return Ok(());
+      }
+    };
+    #[cfg(feature = "compress")]
+    let compress = RespCompress::for_head(&head, env.cfg.compress);
+    #[cfg(not(feature = "compress"))]
+    let compress = RespCompress::default();
+    let ctx = Ctx::new(
+      PeerAddr::new(peer),
+      head,
+      body,
+      Rc::clone(&env.router.state),
+    );
+    let resp = env.router.call(ctx, env.alt_svc).await;
+    let meta = RespMeta {
+      version,
+      is_head,
+      req_keep_alive: req_keep,
+      keep_alive: env.cfg.keep_alive,
+      compress,
+    };
+    let keep = match write_response(conn.io_mut(), resp, meta).await {
+      Ok(keep) => keep,
+      Err(err) => {
+        debug!(target: CONN_TARGET, "h1 write failed peer={peer}: {err}");
+        return Ok(());
+      }
+    };
+    if !keep {
+      break;
+    }
+  }
+  let _ = conn.io_mut().shutdown().await;
+  Ok(())
+}
+
+/// Waits for the next request head, or `None` when the connection must close.
+///
+/// `honor_shutdown` is false for the first head of an already accepted
+/// connection: the peer owns that request even if the latch was hit between
+/// `accept` and the first read.
+async fn next_head<I, S, C>(
+  conn: &mut H1Conn<I>,
+  env: &ConnEnv<S, C>,
+  honor_shutdown: bool,
+  peer: SocketAddr,
+) -> Result<Option<RequestHead>>
+where
+  I: AsyncReadRent + AsyncWriteRentVec,
+{
+  let head = if honor_shutdown {
+    match select(
+      conn.read_head(),
+      wait_shutdown(env.flag.clone(), Rc::clone(&env.notify)),
+    )
+    .await
+    {
+      Either::Left(head) => head,
+      Either::Right(()) => return Ok(None),
+    }
+  } else {
+    conn.read_head().await
+  };
+  match head {
+    Ok(head) => Ok(Some(head)),
+    Err(err) => {
+      if matches!(err, SrvError::Timeout) && !honor_shutdown {
+        warn!(target: CONN_TARGET, "h1 head timeout peer={peer}: {err}");
+      } else if matches!(err, SrvError::Timeout) {
+        debug!(target: CONN_TARGET, "h1 keep-alive timeout peer={peer}: {err}");
+      } else if SrvError::is_client_error(&err) {
+        warn!(target: CONN_TARGET, "h1 bad head peer={peer}: {err}");
+      }
+      if SrvError::is_client_error(&err) {
+        respond_error(conn.io_mut(), err.status(), Version::Http11).await;
+      }
+      Ok(None)
+    }
+  }
+}
+
+/// Applies every `Expect` field and sends `100 Continue` when the client waits
+/// for it.
+///
+/// Returns `false` after an error response was written.
+async fn apply_expect<I: AsyncWriteRent>(
+  io: &mut I,
+  head: &RequestHead,
+  version: Version,
+  max_body_len: usize,
+) -> Result<bool> {
+  let mut expect_continue = false;
+  for val in head.header_all("expect") {
+    for token in val.split(',') {
+      let token = token.trim();
+      if token.eq_ignore_ascii_case("100-continue") {
+        expect_continue = true;
+      } else {
+        respond_error(io, StatusCode::EXPECTATION_FAILED, version).await;
+        return Ok(false);
+      }
+    }
+  }
+  if !expect_continue || version != Version::Http11 {
+    return Ok(true);
+  }
+  if let BodyMode::Length(len) = head.body_mode()
+    && len > max_body_len as u64
+  {
+    respond_error(io, StatusCode::PAYLOAD_TOO_LARGE, version).await;
+    return Ok(false);
+  }
+  if head.body_mode() != BodyMode::Empty {
+    let (res, _) = io
+      .write_all(LocalBuf::from_static(b"HTTP/1.1 100 Continue\r\n\r\n"))
+      .await;
+    if res.is_err() {
+      return Ok(false);
+    }
+    io.flush().await.map_err(SrvError::Io)?;
+  }
+  Ok(true)
+}
+
+/// Writes a minimal error response and closes the connection.
+async fn respond_error<I: AsyncWriteRent>(io: &mut I, status: StatusCode, version: Version) {
+  let mut out = LocalBufMut::with_cap(96);
+  out.put_slice(if version == Version::Http10 {
+    b"HTTP/1.0 "
+  } else {
+    b"HTTP/1.1 "
+  });
+  let mut num = Buffer::new();
+  out.put_slice(num.format(status.as_u16()).as_bytes());
+  out.put_u8(b' ');
+  out.put_slice(status.reason().as_bytes());
+  out.put_slice(b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+  let _ = io.write_all(out.freeze()).await;
+}
