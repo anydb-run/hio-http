@@ -200,6 +200,10 @@ impl<S: 'static, C: Service<S> + 'static> Role<ServerSide, ServerExtra> for Serv
       conn.maybe_flush_credit(self);
       return reset_stream(self, conn, &slot, CODE_STREAM_CLOSED);
     }
+    if slot.extra.body_timed_out.get() {
+      conn.maybe_flush_credit(self);
+      return reset_stream(self, conn, &slot, CODE_CANCEL);
+    }
     let data_len = range.len();
     let queue = slot.extra.req_queue.borrow().clone();
     if let Some(queue) = queue {

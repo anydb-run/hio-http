@@ -60,6 +60,9 @@ pub(super) fn process_head<S: 'static, C: Service<S> + 'static>(
     if slot.extra.remote_end.get() {
       return reset_stream(role, conn, &slot, CODE_STREAM_CLOSED);
     }
+    if slot.extra.body_timed_out.get() {
+      return reset_stream(role, conn, &slot, CODE_CANCEL);
+    }
     if decoded.oversize {
       return reset_stream(role, conn, &slot, CODE_CALM);
     }

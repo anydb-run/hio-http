@@ -5,20 +5,21 @@ use std::rc::Rc;
 use hio_buf::LocalBuf;
 use hio_exec::{Either, select};
 use hio_h2::{
-  frame::{CODE_INTERNAL, FRAME_RST_STREAM},
+  frame::{CODE_INTERNAL, CODE_NO_ERROR, FRAME_RST_STREAM},
   mux::send::{SendEnd, send_body},
 };
 #[cfg(feature = "compress")]
 use hio_sync::mpsc::Receiver;
 
 use super::{
-  conn::{Shared, StreamSlot},
+  conn::{RESET_WIN_CAP, Shared, StreamSlot},
   head::encode_response,
 };
 #[cfg(feature = "compress")]
 use crate::compress::{StreamCoder, compress_body, concat_li, stream_coder};
 use crate::{
   body::{DeferredHead, StreamBody, StreamDoneGuard, StreamOutcome, buffer_until_release},
+  error::SrvError,
   http::{HeaderLi, RespCompress, StatusCode, clamp_status},
   response::{Body, Response},
 };
@@ -471,11 +472,29 @@ async fn send_data(
   )
 }
 
-/// Marks the local side finished and retires the stream from the map.
+/// Marks the local side finished, terminates an open peer send half per
+/// RFC 9113 section 8.1, and retires the stream from the map.
 fn finish_stream(shared: &Rc<Shared>, slot: &Rc<StreamSlot>) {
   slot.local_end.set(true);
   let mut st = shared.state.borrow_mut();
+  let reset_no_error =
+    !st.closed && !slot.extra.aborted.get() && !slot.removed.get() && !slot.extra.remote_end.get();
+  if reset_no_error {
+    st.extra.deadline.remove(&slot.id);
+    if let Some(queue) = slot.extra.req_queue.borrow_mut().take() {
+      queue.fail(SrvError::UnexpectedEof);
+    }
+    let in_flight = slot.flow.recv.get();
+    if in_flight > 0 && st.extra.reset_win.len() < RESET_WIN_CAP {
+      st.extra.reset_win.insert(slot.id, in_flight);
+    }
+    st.out
+      .push_frame(FRAME_RST_STREAM, 0, slot.id, &CODE_NO_ERROR.to_be_bytes());
+  }
   st.remove_slot(slot);
   drop(st);
+  if reset_no_error {
+    shared.write_gate.bump();
+  }
   shared.drain_gate.bump();
 }

@@ -14,9 +14,9 @@ use hio_buf::{LocalBuf, LocalBufMut, WriteRentExt};
 use hio_exec::{Either, Executor, select, spawn_local, yield_now};
 use hio_h2::{
   frame::{
-    CODE_INTERNAL, FLAG_ACK, FLAG_END_HEADER, FLAG_END_STREAM, FRAME_DATA, FRAME_HEADER,
-    FRAME_RST_STREAM, FRAME_SETTING, FRAME_WINDOW_UPDATE, FrameReader, INITIAL_WINDOW, PREFACE,
-    frame_buf, read_frame_bounded, read_u32,
+    CODE_CANCEL, CODE_INTERNAL, CODE_NO_ERROR, FLAG_ACK, FLAG_END_HEADER, FLAG_END_STREAM,
+    FRAME_DATA, FRAME_HEADER, FRAME_RST_STREAM, FRAME_SETTING, FRAME_WINDOW_UPDATE, FrameReader,
+    INITIAL_WINDOW, PREFACE, frame_buf, read_frame_bounded, read_u32,
   },
   hpack::{HpackDecoder, HpackEncoder},
 };
@@ -422,6 +422,8 @@ fn h2_streaming_body_timeout_delivers_srv_error_timeout() {
     let mut fr = FrameReader::new();
     let mut dec = HpackDecoder::new();
     let mut status_408 = false;
+    let mut end_408 = false;
+    let mut rst_code = None;
     while let Ok(Some(frame)) =
       read_frame_bounded(&mut rx, &mut fr, Some(Duration::from_secs(5))).await
     {
@@ -434,11 +436,15 @@ fn h2_streaming_body_timeout_delivers_srv_error_timeout() {
           .iter()
           .any(|f| f.name.as_slice() == b":status" && f.val.as_slice() == b"408");
         if frame.flag & FLAG_END_STREAM != 0 {
-          break;
+          end_408 = true;
         }
-      } else if (frame.kind == FRAME_DATA && frame.id == 1 && frame.flag & FLAG_END_STREAM != 0)
-        || (frame.kind == FRAME_RST_STREAM && frame.id == 1)
-      {
+      } else if frame.kind == FRAME_DATA && frame.id == 1 && frame.flag & FLAG_END_STREAM != 0 {
+        end_408 = true;
+      } else if frame.kind == FRAME_RST_STREAM && frame.id == 1 && frame.payload.len() >= 4 {
+        rst_code = Some(read_u32(frame.payload.as_slice()));
+        break;
+      }
+      if end_408 && rst_code.is_some() {
         break;
       }
     }
@@ -449,7 +455,99 @@ fn h2_streaming_body_timeout_delivers_srv_error_timeout() {
       *seen_err.borrow()
     );
     assert!(status_408, "expected 408 Request Timeout response");
+    assert!(end_408, "expected END_STREAM on 408 response");
+    assert_eq!(
+      rst_code,
+      Some(CODE_NO_ERROR),
+      "expected RFC 9113 8.1 RST_STREAM(NO_ERROR) when peer never ended request stream"
+    );
 
+    drop(tx);
+    driver.inject_signal(SignalKind::Interrupt);
+    for _ in 0..64 {
+      if flag.hit() {
+        break;
+      }
+      yield_now().await;
+    }
+    let _ = srv_task.await;
+  });
+}
+
+#[test]
+fn h2_streaming_body_timeout_late_data_resets_with_cancel() {
+  let (driver, exec, core) = setup();
+  exec.block_on(async {
+    let listener = TcpListener::bind(core.clone(), any_addr()).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let flag = ShutdownFlag::new();
+    let srv_flag = flag.clone();
+    let timeout_hit = Rc::new(Notify::new());
+    let allow_408 = Rc::new(Notify::new());
+    let h_hit = Rc::clone(&timeout_hit);
+    let h_allow = Rc::clone(&allow_408);
+    let router = Router::new().post("/timeout", move |ctx: Ctx<()>| {
+      let hit = Rc::clone(&h_hit);
+      let allow = Rc::clone(&h_allow);
+      async move {
+        let Some(mut body) = ctx.take_stream_body() else {
+          return Response::new(StatusCode::BAD_REQUEST);
+        };
+        let res = body.next_chunk().await;
+        assert!(matches!(res, Err(SrvError::Timeout)));
+        hit.notify_one();
+        allow.notified().await;
+        Response::new(StatusCode::REQUEST_TIMEOUT)
+      }
+    });
+
+    let srv_task = spawn_local(async move {
+      let _ = Server::with_listener(listener)
+        .cfg(
+          SrvCfg::new()
+            .with_stream_body(true)
+            .with_body_timeout(Duration::from_millis(50)),
+        )
+        .with_shutdown_flag(srv_flag)
+        .serve(router)
+        .await;
+    });
+
+    let tcp = TcpStream::connect(core, addr).await.expect("connect");
+    let (mut rx, mut tx) = tcp.into_split();
+    let mut enc = HpackEncoder::new();
+    let head = encode_h2_head(&mut enc, "POST", "/timeout", Some(128));
+    let mut wire = LocalBufMut::new();
+    wire.put_slice(PREFACE);
+    wire.put_slice(frame_buf(FRAME_SETTING, 0, 0, &[]).as_slice());
+    wire.put_slice(frame_buf(FRAME_SETTING, FLAG_ACK, 0, &[]).as_slice());
+    wire.put_slice(frame_buf(FRAME_HEADER, FLAG_END_HEADER, 1, head.as_slice()).as_slice());
+    let (res, _) = tx.write_all(wire.freeze()).await;
+    res.expect("write stalling POST headers");
+
+    timeout_hit.notified().await;
+    let (res, _) = tx
+      .write_all(frame_buf(FRAME_DATA, 0, 1, b"late-payload"))
+      .await;
+    res.expect("write late DATA frame");
+
+    let mut fr = FrameReader::new();
+    let mut rst_code = None;
+    while let Ok(Some(frame)) =
+      read_frame_bounded(&mut rx, &mut fr, Some(Duration::from_secs(5))).await
+    {
+      if frame.kind == FRAME_RST_STREAM && frame.id == 1 && frame.payload.len() >= 4 {
+        rst_code = Some(read_u32(frame.payload.as_slice()));
+        break;
+      }
+    }
+    assert_eq!(
+      rst_code,
+      Some(CODE_CANCEL),
+      "late DATA after body_timeout must reset with CODE_CANCEL, not CODE_STREAM_CLOSED"
+    );
+
+    allow_408.notify_one();
     drop(tx);
     driver.inject_signal(SignalKind::Interrupt);
     for _ in 0..64 {

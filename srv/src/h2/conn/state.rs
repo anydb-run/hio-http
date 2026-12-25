@@ -29,6 +29,8 @@ pub(crate) struct ServerSide {
   pub(crate) content_len: Cell<Option<u64>>,
   /// Whether the peer ended its side.
   pub(crate) remote_end: Cell<bool>,
+  /// Whether local body reception timed out before the peer sent `END_STREAM`.
+  pub(crate) body_timed_out: Cell<bool>,
   /// Whether the stream was aborted by the peer or the connection.
   pub(crate) aborted: Cell<bool>,
 }
@@ -44,6 +46,7 @@ impl ServerSide {
       recv_bytes: Cell::new(0),
       content_len: Cell::new(None),
       remote_end: Cell::new(false),
+      body_timed_out: Cell::new(false),
       aborted: Cell::new(false),
     }
   }

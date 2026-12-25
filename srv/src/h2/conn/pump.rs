@@ -19,7 +19,7 @@ use hio_trait::{AsyncReadRent, ErrorKind, IoError, IoResult};
 use super::{
   dispatch::{RequestEnv, ServerRole, Shared},
   lifecycle::reset_stream,
-  state::{ServerExtra, ServerSide, State, end_recv, read_watchdog},
+  state::{ServerExtra, ServerSide, State, read_watchdog},
 };
 use crate::{
   error::SrvError,
@@ -122,7 +122,8 @@ where
         continue;
       };
       if let Some(queue) = slot.extra.req_queue.borrow_mut().take() {
-        end_recv(&mut st, &slot);
+        st.extra.deadline.remove(&id);
+        slot.extra.body_timed_out.set(true);
         queue.fail(SrvError::Timeout);
         continue;
       }
