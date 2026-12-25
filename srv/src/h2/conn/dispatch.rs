@@ -21,7 +21,7 @@ use super::{
   lifecycle::{finish_request, note_reset_or_fail, process_head, reset_stream},
   state::{ServerExtra, ServerSide, State, StreamSlot, end_recv, new_state},
 };
-use crate::{h2::H2Cfg, layer::Service, server::App};
+use crate::{error::SrvError, h2::H2Cfg, layer::Service, server::App};
 
 /// Stream reset by this server.
 const TXT_STREAM_RESET: &str = "stream reset";
@@ -128,6 +128,25 @@ impl Shared {
     self.send_gate.bump();
     self.drain_gate.bump();
   }
+
+  /// Credits consumed payload bytes back to the stream RX window.
+  pub(crate) fn credit_stream_rx(&self, stream_id: u32, len: usize) {
+    if len == 0 {
+      return;
+    }
+    let mut st = self.state.borrow_mut();
+    if st.closed {
+      return;
+    }
+    let Some(slot) = st.stream_map.get(&stream_id).cloned() else {
+      return;
+    };
+    if let Some(inc) = slot.flow.consume(len) {
+      st.out.push_window(stream_id, inc);
+      drop(st);
+      self.write_gate.bump();
+    }
+  }
 }
 
 impl<S: 'static, C: Service<S> + 'static> Role<ServerSide, ServerExtra> for ServerRole<'_, S, C> {
@@ -182,6 +201,54 @@ impl<S: 'static, C: Service<S> + 'static> Role<ServerSide, ServerExtra> for Serv
       return reset_stream(self, conn, &slot, CODE_STREAM_CLOSED);
     }
     let data_len = range.len();
+    let queue = slot.extra.req_queue.borrow().clone();
+    if let Some(queue) = queue {
+      let have = slot.extra.recv_bytes.get();
+      if data_len > self.env.cfg.max_body_len.saturating_sub(have) {
+        conn.maybe_flush_credit(self);
+        queue.fail(SrvError::BodyTooLarge);
+        return reset_stream(self, conn, &slot, CODE_CANCEL);
+      }
+      let new_have = have.saturating_add(data_len);
+      if let Some(want) = slot.extra.content_len.get()
+        && new_have as u64 > want
+      {
+        conn.maybe_flush_credit(self);
+        queue.fail(SrvError::BadRequest("content-length exceeded"));
+        return reset_stream(self, conn, &slot, CODE_PROTOCOL);
+      }
+      slot.extra.recv_bytes.set(new_have);
+      if queue.is_closed() {
+        // Handler dropped `ReqBody` early; credit RX immediately so remaining
+        // inbound frames cannot stall the connection window.
+        conn.credit_stream(self, &slot, full as usize);
+      } else {
+        let pad = (full as usize).saturating_sub(data_len);
+        if pad > 0 {
+          conn.credit_stream(self, &slot, pad);
+        }
+        let data = if frame.flag & FLAG_PADDED == 0 {
+          frame.payload
+        } else {
+          frame.payload.slice(range)
+        };
+        queue.push(data);
+      }
+      if frame.flag & FLAG_END_STREAM != 0 {
+        if let Some(want) = slot.extra.content_len.get()
+          && want != new_have as u64
+        {
+          conn.maybe_flush_credit(self);
+          queue.fail(SrvError::UnexpectedEof);
+          return reset_stream(self, conn, &slot, CODE_PROTOCOL);
+        }
+        end_recv(conn, &slot);
+        queue.finish();
+        slot.extra.req_queue.borrow_mut().take();
+      }
+      conn.maybe_flush_credit(self);
+      return true;
+    }
     let have = slot.extra.body.borrow().len();
     // The subtraction saturates, so a body ceiling near `usize::MAX` cannot
     // wrap the comparison into accepting an oversized frame.

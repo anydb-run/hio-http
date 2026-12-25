@@ -3,15 +3,16 @@
 use core::future::pending;
 
 use hio_buf::{IoPair, LocalBuf, LocalBufMut, WriteRentExt};
+use hio_exec::{Either, select};
 use hio_http_base::grammar::{has_bad_field_ctl, is_hop_field, is_token};
 use hio_sync::mpsc::Receiver;
-use hio_trait::{AsyncWriteRent, AsyncWriteRentVec};
+use hio_trait::{AsyncWriteRent, AsyncWriteRentVec, ErrorKind, IoError};
 use itoa::Buffer;
 
 #[cfg(feature = "compress")]
 use crate::compress::{StreamCoder, compress_body, concat_li, stream_coder};
 use crate::{
-  body::{StreamBody, StreamDoneGuard, StreamOutcome, buffer_until_release},
+  body::{DeferredHead, StreamBody, StreamDoneGuard, StreamOutcome, buffer_until_release},
   error::{Result, SrvError},
   http::{HeaderLi, RespCompress, StatusCode, Version, clamp_status, drop_invalid_field},
   response::{Body, Response},
@@ -53,7 +54,7 @@ pub(crate) async fn write_response<S: AsyncWriteRentVec>(
   let comp = resp.compress_override().unwrap_or(meta.compress);
   #[cfg(not(feature = "compress"))]
   let comp = meta.compress;
-  let (status, mut header_li, body, no_compress) = resp.into_head_body();
+  let (status, mut header_li, body, no_compress, empty_len) = resp.into_head_body_len();
   let status = clamp_status(status);
   let comp = comp.with_no_compress(no_compress);
   let stream = matches!(&body, Body::Stream(_));
@@ -63,10 +64,15 @@ pub(crate) async fn write_response<S: AsyncWriteRentVec>(
   match body {
     Body::Empty => {
       let bodyless = meta.is_head || status.is_bodyless();
+      let head_len = if meta.is_head {
+        empty_len.unwrap_or(0)
+      } else {
+        0
+      };
       let head = encode_head(
         status,
         &header_li,
-        Some(0),
+        Some(head_len),
         meta,
         Framing {
           bodyless,
@@ -113,6 +119,7 @@ pub(crate) async fn write_response<S: AsyncWriteRentVec>(
       }
       let StreamBody {
         mut rx,
+        head,
         close_guard: _close_guard,
         done_hook,
         ..
@@ -129,6 +136,7 @@ pub(crate) async fn write_response<S: AsyncWriteRentVec>(
           comp,
         },
         H1StreamOut {
+          head: &head,
           pending_li: &mut pending_li,
           rx: &mut rx,
           done_guard: &mut done_guard,
@@ -169,6 +177,10 @@ async fn write_deferred_stream<S: AsyncWriteRentVec>(
   deferred.apply(&mut status, &mut header_li);
   let status = clamp_status(status);
   done_guard.set_status(status);
+  if deferred.is_tx_aborted() {
+    done_guard.finish(StreamOutcome::Aborted);
+    return Err(SrvError::Io(IoError::new(ErrorKind::ConnectionAborted)));
+  }
   let keep = meta.req_keep_alive && meta.keep_alive && meta.version == Version::Http11;
 
   // Every sender already dropped, so the complete body is buffered: upgrade it
@@ -229,6 +241,7 @@ async fn write_deferred_stream<S: AsyncWriteRentVec>(
       comp,
     },
     H1StreamOut {
+      head: &deferred,
       pending_li: &mut pending_li,
       rx: &mut rx,
       done_guard: &mut done_guard,
@@ -253,6 +266,8 @@ struct H1StreamSpec<'a> {
 
 /// Body state of one HTTP/1 stream write.
 struct H1StreamOut<'a> {
+  /// Shared deferred/abort stream state.
+  head: &'a DeferredHead,
   /// Chunks buffered before the head was released.
   pending_li: &'a mut Vec<LocalBuf>,
   /// Remaining chunk source.
@@ -275,10 +290,15 @@ async fn write_stream_body<S: AsyncWriteRentVec>(
     comp,
   } = spec;
   let H1StreamOut {
+    head: stream_head,
     pending_li,
     rx,
     done_guard,
   } = out;
+  if stream_head.is_tx_aborted() {
+    done_guard.finish(StreamOutcome::Aborted);
+    return Err(SrvError::Io(IoError::new(ErrorKind::ConnectionAborted)));
+  }
   let bodyless = meta.is_head || status.is_bodyless();
   #[cfg(feature = "compress")]
   let mut coder = stream_coder(status, meta.is_head, header_li, comp);
@@ -316,16 +336,36 @@ async fn write_stream_body<S: AsyncWriteRentVec>(
     // The compressed path reports its outcome once, at this call site, so an
     // I/O or encoder error is never misclassified as `Aborted` by the guard's
     // drop path.
-    match write_compressed_stream(io, coder, pending_li, rx, done_guard, chunked).await {
+    match write_compressed_stream(
+      io,
+      stream_head,
+      CompressStream {
+        coder,
+        pending_li,
+        rx,
+      },
+      done_guard,
+      chunked,
+    )
+    .await
+    {
       Ok(()) => done_guard.finish(StreamOutcome::Completed),
       Err(err) => {
-        done_guard.finish(StreamOutcome::IoErr);
+        if stream_head.is_tx_aborted() {
+          done_guard.finish(StreamOutcome::Aborted);
+        } else {
+          done_guard.finish(StreamOutcome::IoErr);
+        }
         return Err(err);
       }
     }
     return Ok(keep);
   }
   for data in pending_li.drain(..) {
+    if stream_head.is_tx_aborted() {
+      done_guard.finish(StreamOutcome::Aborted);
+      return Err(SrvError::Io(IoError::new(ErrorKind::ConnectionAborted)));
+    }
     let len = data.len();
     if let Err(err) = write_data(io, data, chunked).await {
       done_guard.finish(StreamOutcome::IoErr);
@@ -333,13 +373,29 @@ async fn write_stream_body<S: AsyncWriteRentVec>(
     }
     done_guard.add_byte(len);
   }
-  while let Some(data) = rx.recv().await {
+  loop {
+    if stream_head.is_tx_aborted() {
+      done_guard.finish(StreamOutcome::Aborted);
+      return Err(SrvError::Io(IoError::new(ErrorKind::ConnectionAborted)));
+    }
+    let data = match select(stream_head.abort_notified(), rx.recv()).await {
+      Either::Left(()) => {
+        done_guard.finish(StreamOutcome::Aborted);
+        return Err(SrvError::Io(IoError::new(ErrorKind::ConnectionAborted)));
+      }
+      Either::Right(Some(data)) => data,
+      Either::Right(None) => break,
+    };
     let len = data.len();
     if let Err(err) = write_data(io, data, chunked).await {
       done_guard.finish(StreamOutcome::IoErr);
       return Err(err);
     }
     done_guard.add_byte(len);
+  }
+  if stream_head.is_tx_aborted() {
+    done_guard.finish(StreamOutcome::Aborted);
+    return Err(SrvError::Io(IoError::new(ErrorKind::ConnectionAborted)));
   }
   if let Err(err) = finish_stream(io, chunked).await {
     done_guard.finish(StreamOutcome::IoErr);
@@ -349,6 +405,14 @@ async fn write_stream_body<S: AsyncWriteRentVec>(
   Ok(keep)
 }
 
+/// Borrowed state of a compressed HTTP/1.1 streaming response.
+#[cfg(feature = "compress")]
+struct CompressStream<'a> {
+  coder: &'a mut StreamCoder,
+  pending_li: &'a mut Vec<LocalBuf>,
+  rx: &'a mut Receiver<LocalBuf>,
+}
+
 /// Drains the channel after every chunk, sync-flushes and writes the result.
 ///
 /// Errors are returned untouched: the caller finishes the guard with
@@ -356,24 +420,37 @@ async fn write_stream_body<S: AsyncWriteRentVec>(
 #[cfg(feature = "compress")]
 async fn write_compressed_stream<S: AsyncWriteRentVec>(
   io: &mut S,
-  coder: &mut StreamCoder,
-  pending_li: &mut Vec<LocalBuf>,
-  rx: &mut Receiver<LocalBuf>,
+  stream_head: &DeferredHead,
+  state: CompressStream<'_>,
   done_guard: &mut StreamDoneGuard,
   chunked: bool,
 ) -> Result<()> {
-  for data in pending_li.drain(..) {
-    coder.push(data.as_slice())?;
-  }
-  flush_coder(io, coder, done_guard, chunked).await?;
-  while let Some(data) = rx.recv().await {
-    if !data.is_empty() {
-      coder.push(data.as_slice())?;
+  for data in state.pending_li.drain(..) {
+    if stream_head.is_tx_aborted() {
+      return Err(SrvError::Io(IoError::new(ErrorKind::ConnectionAborted)));
     }
-    coder.drain_ready(rx)?;
-    flush_coder(io, coder, done_guard, chunked).await?;
+    state.coder.push(data.as_slice())?;
   }
-  let tail = coder.finish()?;
+  flush_coder(io, state.coder, done_guard, chunked).await?;
+  loop {
+    if stream_head.is_tx_aborted() {
+      return Err(SrvError::Io(IoError::new(ErrorKind::ConnectionAborted)));
+    }
+    let data = match select(stream_head.abort_notified(), state.rx.recv()).await {
+      Either::Left(()) => return Err(SrvError::Io(IoError::new(ErrorKind::ConnectionAborted))),
+      Either::Right(Some(data)) => data,
+      Either::Right(None) => break,
+    };
+    if !data.is_empty() {
+      state.coder.push(data.as_slice())?;
+    }
+    state.coder.drain_ready(state.rx)?;
+    flush_coder(io, state.coder, done_guard, chunked).await?;
+  }
+  if stream_head.is_tx_aborted() {
+    return Err(SrvError::Io(IoError::new(ErrorKind::ConnectionAborted)));
+  }
+  let tail = state.coder.finish()?;
   if !tail.is_empty() {
     let len = tail.len();
     write_data(io, tail, chunked).await?;

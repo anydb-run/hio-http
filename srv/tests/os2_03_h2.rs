@@ -1,0 +1,358 @@
+//! HTTP/2 regression tests for `OS2_03` (`ReqBody`, `without_body_content_length`,
+//! and mid-stream `ChunkTx::abort`).
+
+#![cfg(feature = "h2")]
+
+use core::{
+  cell::{Cell, RefCell},
+  net::Ipv4Addr,
+  time::Duration,
+};
+use std::{net::SocketAddr, rc::Rc};
+
+use hio_buf::{LocalBuf, LocalBufMut, WriteRentExt};
+use hio_exec::{Either, Executor, select, spawn_local, yield_now};
+use hio_h2::{
+  frame::{
+    CODE_INTERNAL, FLAG_ACK, FLAG_END_HEADER, FLAG_END_STREAM, FRAME_DATA, FRAME_HEADER,
+    FRAME_RST_STREAM, FRAME_SETTING, FRAME_WINDOW_UPDATE, FrameReader, INITIAL_WINDOW, PREFACE,
+    frame_buf, read_frame_bounded, read_u32,
+  },
+  hpack::{HpackDecoder, HpackEncoder},
+};
+use hio_http_base::vocab::StatusCode;
+use hio_mock::MockDriver;
+use hio_net::NetCore;
+use hio_signal::ShutdownFlag;
+use hio_srv::{Ctx, Response, Router, Server, SrvCfg, SrvError, StreamBody, StreamOutcome};
+use hio_sync::Notify;
+use hio_tcp::{TcpListener, TcpStream};
+use hio_trait::{DriverCfg, SignalKind};
+
+type MockExec = Executor<MockDriver, Rc<MockDriver>>;
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+const CHUNK_SZ: usize = 64 * 1024;
+const HEAD_FIVE_GIB: u64 = 5 * 1024 * 1024 * 1024;
+
+fn setup() -> (Rc<MockDriver>, MockExec, NetCore<MockDriver>) {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let core = NetCore::new(Rc::clone(&driver));
+  (driver, exec, core)
+}
+
+fn any_addr() -> SocketAddr {
+  SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+}
+
+fn fnv_step(mut hash: u64, data: &[u8]) -> u64 {
+  for &byte in data {
+    hash ^= u64::from(byte);
+    hash = hash.wrapping_mul(FNV_PRIME);
+  }
+  hash
+}
+
+fn fill_pattern(buf: &mut [u8], seq: usize) {
+  let seed = ((seq as u8).wrapping_mul(37)).wrapping_add(11);
+  for (idx, slot) in buf.iter_mut().enumerate() {
+    *slot = seed.wrapping_add((idx as u8).wrapping_mul(13));
+  }
+}
+
+async fn handle_stream_put(ctx: Ctx<()>) -> Response {
+  assert!(
+    ctx.body().is_empty(),
+    "streaming mode must not pre-buffer body onto Ctx"
+  );
+  let Some(mut body) = ctx.take_stream_body() else {
+    return Response::new(StatusCode::BAD_REQUEST);
+  };
+  let mut total = 0_u64;
+  let mut hash = FNV_OFFSET;
+  loop {
+    match body.next_chunk().await {
+      Ok(Some(chunk)) => {
+        assert!(!chunk.is_empty());
+        assert!(chunk.len() <= CHUNK_SZ);
+        total = total.saturating_add(chunk.len() as u64);
+        hash = fnv_step(hash, chunk.as_slice());
+      }
+      Ok(None) => break,
+      Err(SrvError::BodyTooLarge) => return Response::new(StatusCode::PAYLOAD_TOO_LARGE),
+      Err(_) => return Response::new(StatusCode::BAD_REQUEST),
+    }
+  }
+  assert_eq!(body.bytes_read(), total);
+  Response::new(StatusCode::OK)
+    .header("x-total", total.to_string())
+    .header("x-hash", format!("{hash:016x}"))
+}
+
+fn encode_h2_head(enc: &mut HpackEncoder, method: &str, path: &str, len: Option<u64>) -> LocalBuf {
+  let mut out = LocalBufMut::new();
+  enc.encode_header(&mut out, ":method", method);
+  enc.encode_header(&mut out, ":scheme", "http");
+  enc.encode_header(&mut out, ":path", path);
+  enc.encode_header(&mut out, ":authority", "localhost");
+  if let Some(n) = len {
+    enc.encode_header(&mut out, "content-length", &n.to_string());
+  }
+  out.freeze()
+}
+
+#[test]
+fn h2_streaming_put_head_length_and_stream_abort() {
+  let (driver, exec, core) = setup();
+  exec.block_on(async {
+    let listener = TcpListener::bind(core.clone(), any_addr()).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let flag = ShutdownFlag::new();
+    let srv_flag = flag.clone();
+    let abort_outcome = Rc::new(Cell::new(None::<StreamOutcome>));
+    let abort_cb = Rc::clone(&abort_outcome);
+    let abort_gate = Rc::new(Notify::new());
+    let h2_abort_gate = Rc::clone(&abort_gate);
+    let router = Router::new()
+      .put("/put", handle_stream_put)
+      .route("/head-5g", hio_srv::MethodFilter::Head, || async {
+        Response::new(StatusCode::OK).without_body_content_length(HEAD_FIVE_GIB)
+      })
+      .get("/abort", move || {
+        let cb = Rc::clone(&abort_cb);
+        let gate = Rc::clone(&h2_abort_gate);
+        async move {
+          let (tx, body) = StreamBody::channel(2);
+          spawn_local(async move {
+            let _ = tx.send("h2-part-1").await;
+            gate.notified().await;
+            tx.abort();
+          })
+          .detach();
+          Response::stream(body.on_done(move |done| {
+            cb.set(Some(done.outcome));
+          }))
+        }
+      });
+
+    let srv_task = spawn_local(async move {
+      let _ = Server::with_listener(listener)
+        .cfg(
+          SrvCfg::new()
+            .with_stream_body(true)
+            .with_max_body_len(96 * 1024 * 1024),
+        )
+        .with_shutdown_flag(srv_flag)
+        .serve(router)
+        .await;
+    });
+
+    let tcp = TcpStream::connect(core, addr).await.expect("connect");
+    let (mut rx, mut tx) = tcp.into_split();
+    let mut wire = LocalBufMut::new();
+    wire.put_slice(PREFACE);
+    wire.put_slice(frame_buf(FRAME_SETTING, 0, 0, &[]).as_slice());
+    wire.put_slice(frame_buf(FRAME_SETTING, FLAG_ACK, 0, &[]).as_slice());
+    let (res, _) = tx.write_all(wire.freeze()).await;
+    res.expect("write h2 preface");
+
+    let h2_total: usize = 70 * 1024 * 1024;
+    let mut enc = HpackEncoder::new();
+    let put_head = encode_h2_head(&mut enc, "PUT", "/put", Some(h2_total as u64));
+    let head3 = encode_h2_head(&mut enc, "HEAD", "/head-5g", None);
+    let abort_head = encode_h2_head(&mut enc, "GET", "/abort", None);
+    let (res, _) = tx
+      .write_all(frame_buf(
+        FRAME_HEADER,
+        FLAG_END_HEADER,
+        1,
+        put_head.as_slice(),
+      ))
+      .await;
+    res.expect("write PUT head");
+
+    // Track peer connection & stream-1 TX windows updated via server WINDOW_UPDATEs.
+    let conn_win = Rc::new(Cell::new(INITIAL_WINDOW));
+    let stream1_win = Rc::new(Cell::new(INITIAL_WINDOW));
+    let got_setting = Rc::new(Cell::new(false));
+    let head1_fields = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    let head3_fields = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    let head3_end = Rc::new(Cell::new(false));
+    let abort_end_stream = Rc::new(Cell::new(false));
+    let abort_rst = Rc::new(Cell::new(None::<u32>));
+
+    let reader_conn_win = Rc::clone(&conn_win);
+    let reader_stream1_win = Rc::clone(&stream1_win);
+    let reader_got_setting = Rc::clone(&got_setting);
+    let r_h1 = Rc::clone(&head1_fields);
+    let r_h3 = Rc::clone(&head3_fields);
+    let r_h3_end = Rc::clone(&head3_end);
+    let r_abort_end = Rc::clone(&abort_end_stream);
+    let r_abort_rst = Rc::clone(&abort_rst);
+    let done1 = Rc::new(Cell::new(false));
+    let r_done1 = Rc::clone(&done1);
+    let r_abort_gate = Rc::clone(&abort_gate);
+
+    let reader_task = spawn_local(async move {
+      let mut fr = FrameReader::new();
+      let mut dec = HpackDecoder::new();
+      while let Ok(Some(frame)) =
+        read_frame_bounded(&mut rx, &mut fr, Some(Duration::from_secs(10))).await
+      {
+        match frame.kind {
+          FRAME_SETTING if frame.flag & FLAG_ACK == 0 => {
+            reader_got_setting.set(true);
+          }
+          FRAME_WINDOW_UPDATE if frame.payload.len() >= 4 => {
+            let inc = i64::from(read_u32(frame.payload.as_slice()) & 0x7fff_ffff);
+            if frame.id == 0 {
+              reader_conn_win.set(reader_conn_win.get() + inc);
+            } else if frame.id == 1 {
+              reader_stream1_win.set(reader_stream1_win.get() + inc);
+            }
+          }
+          FRAME_HEADER => {
+            let decoded = dec
+              .decode_buf(&frame.payload, 16 * 1024, 64)
+              .expect("decode h2 response headers");
+            let pairs: Vec<(String, String)> = decoded
+              .field_li
+              .iter()
+              .map(|f| {
+                (
+                  String::from_utf8_lossy(f.name.as_slice()).into_owned(),
+                  String::from_utf8_lossy(f.val.as_slice()).into_owned(),
+                )
+              })
+              .collect();
+            if frame.id == 1 {
+              *r_h1.borrow_mut() = pairs;
+              if frame.flag & FLAG_END_STREAM != 0 {
+                r_done1.set(true);
+              }
+            } else if frame.id == 3 {
+              *r_h3.borrow_mut() = pairs;
+              if frame.flag & FLAG_END_STREAM != 0 {
+                r_h3_end.set(true);
+              }
+            } else if frame.id == 5 && frame.flag & FLAG_END_STREAM != 0 {
+              r_abort_end.set(true);
+            }
+          }
+          FRAME_DATA => {
+            if frame.id == 1 && frame.flag & FLAG_END_STREAM != 0 {
+              r_done1.set(true);
+            } else if frame.id == 5 {
+              if frame.flag & FLAG_END_STREAM != 0 {
+                r_abort_end.set(true);
+              } else if !frame.payload.is_empty() {
+                r_abort_gate.notify_one();
+              }
+            }
+          }
+          FRAME_RST_STREAM if frame.id == 5 && frame.payload.len() >= 4 => {
+            r_abort_rst.set(Some(read_u32(frame.payload.as_slice())));
+          }
+          _ => {}
+        }
+      }
+    });
+
+    // Stream 70 MiB of DATA respecting flow-control windows from the server's ReqBody consumer.
+    let mut sent = 0_usize;
+    let mut hash = FNV_OFFSET;
+    let mut seq = 0_usize;
+    let mut pattern = vec![0_u8; 16 * 1024];
+    while sent < h2_total {
+      let avail = conn_win.get().min(stream1_win.get());
+      if avail <= 0 {
+        yield_now().await;
+        continue;
+      }
+      let take = (h2_total - sent).min(16 * 1024).min(avail as usize);
+      fill_pattern(&mut pattern[..take], seq);
+      hash = fnv_step(hash, &pattern[..take]);
+      conn_win.set(conn_win.get() - take as i64);
+      stream1_win.set(stream1_win.get() - take as i64);
+      sent += take;
+      let flag = if sent == h2_total { FLAG_END_STREAM } else { 0 };
+      let (res, _) = tx
+        .write_all(frame_buf(FRAME_DATA, flag, 1, &pattern[..take]))
+        .await;
+      res.expect("write h2 DATA");
+      seq += 1;
+      if seq.is_multiple_of(32) {
+        yield_now().await;
+      }
+    }
+    while !done1.get() {
+      yield_now().await;
+    }
+    assert!(got_setting.get());
+    {
+      let h1_list = head1_fields.borrow();
+      assert!(
+        h1_list
+          .iter()
+          .any(|(k, v)| k == "x-total" && v == &h2_total.to_string())
+      );
+      assert!(
+        h1_list
+          .iter()
+          .any(|(k, v)| k == "x-hash" && v == &format!("{hash:016x}"))
+      );
+    }
+
+    // Stream 3: HEAD /head-5g -> exact Content-Length: 5368709120 + END_STREAM.
+    let (res, _) = tx
+      .write_all(frame_buf(
+        FRAME_HEADER,
+        FLAG_END_HEADER | FLAG_END_STREAM,
+        3,
+        head3.as_slice(),
+      ))
+      .await;
+    res.expect("write HEAD frame");
+    while !head3_end.get() {
+      yield_now().await;
+    }
+    assert!(
+      head3_fields
+        .borrow()
+        .iter()
+        .any(|(k, v)| k == "content-length" && v == &HEAD_FIVE_GIB.to_string())
+    );
+
+    // Stream 5: aborted stream must emit RST_STREAM(CODE_INTERNAL) and never END_STREAM.
+    let (res, _) = tx
+      .write_all(frame_buf(
+        FRAME_HEADER,
+        FLAG_END_HEADER | FLAG_END_STREAM,
+        5,
+        abort_head.as_slice(),
+      ))
+      .await;
+    res.expect("write abort GET");
+    while abort_rst.get().is_none() {
+      yield_now().await;
+    }
+    assert_eq!(abort_rst.get(), Some(CODE_INTERNAL));
+    assert!(!abort_end_stream.get());
+    assert_eq!(abort_outcome.get(), Some(StreamOutcome::Aborted));
+
+    drop(tx);
+    driver.inject_signal(SignalKind::Interrupt);
+    for _ in 0..64 {
+      if flag.hit() {
+        break;
+      }
+      yield_now().await;
+    }
+    let _ = srv_task.await;
+    match select(reader_task, yield_now()).await {
+      Either::Left(_) | Either::Right(_) => {}
+    }
+  });
+}

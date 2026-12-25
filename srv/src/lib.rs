@@ -48,6 +48,7 @@ pub(crate) mod h2;
 mod h3;
 mod http;
 mod layer;
+mod req_body;
 mod response;
 mod router;
 mod server;
@@ -77,6 +78,7 @@ pub use self::{
   h1::{H1Conn, RequestHead},
   http::{HeaderLi, HeaderPair, Version},
   layer::{Layer, Service, ServiceFn},
+  req_body::ReqBody,
   response::{ALT_SVC_MAX_AGE, Body, IntoResponse, Response},
   router::{Handler, Merge, MethodFilter, Nest, NoRoute, RouteNode, Router},
   server::{

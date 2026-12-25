@@ -12,15 +12,17 @@
 pub(crate) mod head;
 mod write;
 
-use core::{net::SocketAddr, pin::pin, time::Duration};
+use core::{net::SocketAddr, pin::pin, result::Result as StdResult, time::Duration};
 use std::{
   io::{Error as IoError, Result as IoResultStd},
   rc::Rc,
 };
 
 use hio_buf::LocalBuf;
-use hio_exec::{Either, select, spawn_local, timeout};
-use hio_h3::{H3ConnCfg, H3Request, H3ServerConn, code as h3_code};
+use hio_exec::{
+  Deadline, Either, select, spawn_local, timeout, timeout_at as exec_timeout_at, try_now_ns,
+};
+use hio_h3::{Error as H3Error, H3ConnCfg, H3Request, H3ServerConn, RequestBody, code as h3_code};
 use hio_quic::{Endpoint, Error as QuicError, ServerCfg};
 use hio_signal::ShutdownFlag;
 use hio_sync::{Gate, Notify};
@@ -34,10 +36,12 @@ use crate::compress::{CompressCfg, decompress_request_body};
 use crate::response::Response;
 use crate::{
   ctx::{Ctx, PeerAddr},
+  error::SrvError,
   http::RespCompress,
   layer::Service,
+  req_body::{REQ_STREAM_CAP, REQ_STREAM_CHUNK_MAX, ReqBody, ReqBodyTx},
   router::Router,
-  server::{App, CONN_TARGET, Server, wait_shutdown},
+  server::{App, CONN_TARGET, Server, dur_to_ns, wait_shutdown},
 };
 
 /// Bound on the shutdown `GOAWAY` write, so a peer that stopped reading cannot
@@ -138,6 +142,7 @@ impl<D: TcpDriver> Server<D> {
     let plan = ServePlan {
       max_request,
       body_timeout: cfg.body_timeout,
+      stream_body: cfg.stream_body,
       conn,
       alt_svc,
       drain_timeout: cfg.drain_timeout,
@@ -234,6 +239,7 @@ fn duration_ms(dur: Duration) -> u64 {
 struct ServePlan {
   max_request: usize,
   body_timeout: Duration,
+  stream_body: bool,
   /// Connection tuning.
   conn: H3ConnCfg,
   /// Value advertised in `Alt-Svc`.
@@ -372,6 +378,68 @@ where
     return;
   };
   let (_, mut body, writer) = req.into_part();
+  let is_head = req_head.method().is_head();
+  #[cfg(feature = "compress")]
+  let compress = RespCompress::for_head(&req_head, plan.compress);
+  #[cfg(not(feature = "compress"))]
+  let compress = RespCompress::default();
+  if plan.stream_body {
+    if let Some(want) = body.content_length()
+      && want > plan.conn.max_body_len as u64
+    {
+      let _ = body.stop_sending(h3_code::H3_EXCESSIVE_LOAD);
+      let _ = writer.reset(h3_code::H3_EXCESSIVE_LOAD);
+      return;
+    }
+    let (tx, req_body) = ReqBody::channel(REQ_STREAM_CAP, body.content_length());
+    let ctx = Ctx::with_stream_body(
+      PeerAddr::new(peer),
+      req_head,
+      req_body,
+      Rc::clone(&router.state),
+    );
+    let mut pump = pin!(pump_h3_req_body(
+      &mut body,
+      tx,
+      plan.conn.max_body_len,
+      plan.body_timeout,
+      peer,
+    ));
+    let mut pump_done = false;
+    let outcome = {
+      let mut call = pin!(select(writer.stopped(), router.call(ctx, plan.alt_svc)));
+      match select(&mut pump, &mut call).await {
+        Either::Left(Ok(())) => {
+          pump_done = true;
+          match call.await {
+            Either::Right(resp) => Ok(Some(resp)),
+            Either::Left(_) => Ok(None),
+          }
+        }
+        Either::Left(Err(err)) => Err(err),
+        Either::Right(Either::Left(_)) => Ok(None),
+        Either::Right(Either::Right(resp)) => Ok(Some(resp)),
+      }
+    };
+    let resp = match outcome {
+      Ok(Some(resp)) => resp,
+      Ok(None) => return,
+      Err(err) => {
+        writer.fail(err);
+        return;
+      }
+    };
+    if pump_done {
+      write::write_response(writer, resp, is_head, compress).await;
+    } else {
+      let mut write_fut = pin!(write::write_response(writer, resp, is_head, compress));
+      match select(&mut pump, &mut write_fut).await {
+        Either::Left(Ok(())) | Either::Left(Err(_)) => write_fut.await,
+        Either::Right(()) => {}
+      }
+    }
+    return;
+  }
   let body_buf = match timeout(plan.body_timeout, body.read_all(plan.conn.max_body_len)).await {
     Err(_) => {
       let _ = body.stop_sending(h3_code::H3_REQUEST_CANCELLED);
@@ -402,7 +470,6 @@ where
     Err(err) => {
       // Reject only this request: the QUIC connection keeps serving its other
       // streams.
-      let is_head = req_head.method().is_head();
       write::write_response(
         writer,
         Response::new(err.status()),
@@ -415,11 +482,6 @@ where
   };
   #[cfg(not(feature = "compress"))]
   let body_buf = LocalBuf::from_vec(body_buf);
-  let is_head = req_head.method().is_head();
-  #[cfg(feature = "compress")]
-  let compress = RespCompress::for_head(&req_head, plan.compress);
-  #[cfg(not(feature = "compress"))]
-  let compress = RespCompress::default();
   let ctx = Ctx::new(
     PeerAddr::new(peer),
     req_head,
@@ -430,4 +492,76 @@ where
     return;
   };
   write::write_response(writer, resp, is_head, compress).await;
+}
+
+/// Streams HTTP/3 request body chunks into `tx` under `max_len` and `body_timeout`.
+async fn pump_h3_req_body(
+  body: &mut RequestBody,
+  tx: ReqBodyTx,
+  max_len: usize,
+  body_timeout: Duration,
+  peer: SocketAddr,
+) -> StdResult<(), H3Error> {
+  let deadline = try_now_ns()
+    .ok()
+    .map(|now| now.saturating_add(dur_to_ns(body_timeout)));
+  let mut total: usize = 0;
+  loop {
+    let chunk_res = match deadline.and_then(|d| try_now_ns().ok().map(|n| (d, n))) {
+      Some((dl, now)) => {
+        if now >= dl {
+          tx.fail(SrvError::Timeout);
+          let _ = body.stop_sending(h3_code::H3_REQUEST_CANCELLED);
+          return Ok(());
+        }
+        match exec_timeout_at(Deadline::Ns(dl), body.next_chunk(REQ_STREAM_CHUNK_MAX)).await {
+          Ok(res) => res,
+          Err(_) => {
+            tx.fail(SrvError::Timeout);
+            let _ = body.stop_sending(h3_code::H3_REQUEST_CANCELLED);
+            return Ok(());
+          }
+        }
+      }
+      None => body.next_chunk(REQ_STREAM_CHUNK_MAX).await,
+    };
+    let chunk = match chunk_res {
+      Ok(Some(chunk)) => chunk,
+      Ok(None) => return Ok(()),
+      Err(err) => {
+        warn!(target: CONN_TARGET, "h3 stream body failed peer={peer}: {err}");
+        let srv_err = map_h3_body_err(&err);
+        if err.is_connection() {
+          tx.fail(srv_err);
+          return Err(err);
+        }
+        let code = err.code().unwrap_or(h3_code::H3_REQUEST_INCOMPLETE);
+        let _ = body.stop_sending(code);
+        tx.fail(srv_err);
+        return Ok(());
+      }
+    };
+    if chunk.len() > max_len.saturating_sub(total) {
+      let _ = body.stop_sending(h3_code::H3_EXCESSIVE_LOAD);
+      tx.fail(SrvError::BodyTooLarge);
+      return Ok(());
+    }
+    total += chunk.len();
+    if chunk.is_empty() {
+      continue;
+    }
+    if tx.send(Ok(LocalBuf::from_vec(chunk))).await.is_err() {
+      let _ = body.stop_sending(h3_code::H3_REQUEST_CANCELLED);
+      return Ok(());
+    }
+  }
+}
+
+/// Translates an `hio_h3` stream error into the `hio_srv` vocabulary.
+fn map_h3_body_err(err: &H3Error) -> SrvError {
+  match err.code() {
+    Some(h3_code::H3_EXCESSIVE_LOAD) => SrvError::BodyTooLarge,
+    Some(h3_code::H3_MESSAGE_ERROR) => SrvError::BadRequest("invalid HTTP/3 request body"),
+    _ => SrvError::UnexpectedEof,
+  }
 }

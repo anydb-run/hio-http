@@ -7,7 +7,8 @@ use hio_buf::LocalBuf;
 use hio_exec::{Either, now_ns, select, spawn_local};
 use hio_h2::{
   frame::{
-    CODE_CALM, CODE_COMPRESSION, CODE_PROTOCOL, CODE_REFUSED, CODE_STREAM_CLOSED, FRAME_RST_STREAM,
+    CODE_CALM, CODE_CANCEL, CODE_COMPRESSION, CODE_PROTOCOL, CODE_REFUSED, CODE_STREAM_CLOSED,
+    FRAME_RST_STREAM,
   },
   hpack::trailer_ok,
   mux::conn::TXT_RESET_FLOOD,
@@ -25,9 +26,12 @@ use crate::compress::decompress_request_body;
 use crate::response::Response;
 use crate::{
   ctx::{Ctx, PeerAddr},
+  error::SrvError,
+  h1::RequestHead,
   h2::{head::build_request, stream::write_response},
   http::RespCompress,
   layer::Service,
+  req_body::{H2BodyQueue, ReqBody},
   server::dur_to_ns,
 };
 
@@ -64,6 +68,17 @@ pub(super) fn process_head<S: 'static, C: Service<S> + 'static>(
     if !end_stream || !trailer_ok(&field_li) {
       return reset_stream(role, conn, &slot, CODE_PROTOCOL);
     }
+    if let Some(queue) = slot.extra.req_queue.borrow_mut().take() {
+      if let Some(want) = slot.extra.content_len.get()
+        && want != slot.extra.recv_bytes.get() as u64
+      {
+        queue.fail(SrvError::UnexpectedEof);
+        return reset_stream(role, conn, &slot, CODE_PROTOCOL);
+      }
+      end_recv(conn, &slot);
+      queue.finish();
+      return true;
+    }
     end_recv(conn, &slot);
     finish_request(role, conn, &slot);
     return true;
@@ -97,6 +112,13 @@ pub(super) fn process_head<S: 'static, C: Service<S> + 'static>(
     conn.push_frame(role, FRAME_RST_STREAM, 0, id, &CODE_PROTOCOL.to_be_bytes());
     return note_reset_or_fail(role, conn);
   };
+  if role.env.cfg.stream_body
+    && let Some(want) = content_len
+    && want > role.env.cfg.max_body_len as u64
+  {
+    conn.push_frame(role, FRAME_RST_STREAM, 0, id, &CODE_CANCEL.to_be_bytes());
+    return note_reset_or_fail(role, conn);
+  }
   let Some(permit) = role
     .env
     .router
@@ -106,16 +128,36 @@ pub(super) fn process_head<S: 'static, C: Service<S> + 'static>(
     return true;
   };
   let slot = Rc::new(new_slot(id, conn.peer_win, permit));
-  *slot.extra.head.borrow_mut() = Some(head);
   slot.extra.content_len.set(content_len);
   conn.stream_map.insert(id, Rc::clone(&slot));
+  role.shared.drain_gate.bump();
+  if role.env.cfg.stream_body {
+    if end_stream {
+      if let Some(want) = content_len
+        && want != 0
+      {
+        return reset_stream(role, conn, &slot, CODE_PROTOCOL);
+      }
+      end_recv(conn, &slot);
+      spawn_stream_task(role, &slot, head, ReqBody::empty());
+      return true;
+    }
+    let queue = H2BodyQueue::new(Rc::clone(role.shared), id);
+    *slot.extra.req_queue.borrow_mut() = Some(Rc::clone(&queue));
+    conn.extra.deadline.insert(
+      id,
+      now_ns().saturating_add(dur_to_ns(role.env.cfg.body_timeout)),
+    );
+    spawn_stream_task(role, &slot, head, ReqBody::from_h2(queue, content_len));
+    return true;
+  }
+  *slot.extra.head.borrow_mut() = Some(head);
   if !end_stream {
     conn.extra.deadline.insert(
       id,
       now_ns().saturating_add(dur_to_ns(role.env.cfg.body_timeout)),
     );
   }
-  role.shared.drain_gate.bump();
   if end_stream {
     end_recv(conn, &slot);
     finish_request(role, conn, &slot);
@@ -181,6 +223,38 @@ pub(super) fn finish_request<S: 'static, C: Service<S> + 'static>(
     body,
     Rc::clone(&role.env.router.state),
   );
+  dispatch_ctx(role, slot, ctx, is_head, compress);
+}
+
+/// Spawns one HTTP/2 handler task with a streaming [`ReqBody`].
+fn spawn_stream_task<S: 'static, C: Service<S> + 'static>(
+  role: &ServerRole<'_, S, C>,
+  slot: &Rc<StreamSlot>,
+  head: RequestHead,
+  req_body: ReqBody,
+) {
+  let is_head = head.method().is_head();
+  #[cfg(feature = "compress")]
+  let compress = RespCompress::for_head(&head, role.env.cfg.compress);
+  #[cfg(not(feature = "compress"))]
+  let compress = RespCompress::default();
+  let ctx = Ctx::with_stream_body(
+    PeerAddr::new(role.env.peer),
+    head,
+    req_body,
+    Rc::clone(&role.env.router.state),
+  );
+  dispatch_ctx(role, slot, ctx, is_head, compress);
+}
+
+/// Drives the router and response writer for an admitted HTTP/2 stream.
+fn dispatch_ctx<S: 'static, C: Service<S> + 'static>(
+  role: &ServerRole<'_, S, C>,
+  slot: &Rc<StreamSlot>,
+  ctx: Ctx<S>,
+  is_head: bool,
+  compress: RespCompress,
+) {
   let shared = Rc::clone(role.shared);
   let slot = Rc::clone(slot);
   let router = Rc::clone(&role.env.router);

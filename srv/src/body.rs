@@ -65,7 +65,7 @@ pub(crate) async fn buffer_until_release<A>(
 where
   A: AsyncFn(),
 {
-  while !deferred.is_released() && deferred.tx_cnt() != 0 {
+  while !deferred.is_released() && !deferred.is_tx_aborted() && deferred.tx_cnt() != 0 {
     let step = async {
       match select(deferred.notified(), rx.recv()).await {
         Either::Left(()) => HeadStep::Release,
@@ -118,6 +118,10 @@ pub(crate) struct DeferredHead {
   closed: Cell<bool>,
   /// Waiters notified when the stream body receiver drops.
   close_notify: Notify,
+  /// Whether the producer explicitly aborted the stream mid-response.
+  tx_aborted: Cell<bool>,
+  /// Waiter notified when the producer aborts the stream.
+  abort_notify: Notify,
   /// Status override applied when the head is encoded.
   status: Cell<Option<StatusCode>>,
   /// Header fields appended when the head is encoded.
@@ -133,6 +137,8 @@ impl DeferredHead {
       notify: Notify::new(),
       closed: Cell::new(false),
       close_notify: Notify::new(),
+      tx_aborted: Cell::new(false),
+      abort_notify: Notify::new(),
       status: Cell::new(None),
       header_li: RefCell::new(HeaderLi::new()),
     })
@@ -191,6 +197,25 @@ impl DeferredHead {
   /// Waits for a stream close notification.
   pub(crate) fn close_notified(&self) -> impl Future<Output = ()> + '_ {
     self.close_notify.notified()
+  }
+
+  /// Marks the stream as explicitly aborted by the producer and wakes writers.
+  pub(crate) fn mark_tx_aborted(&self) {
+    if !self.tx_aborted.replace(true) {
+      self.abort_notify.notify_waiter_li();
+      self.notify.notify_one();
+    }
+  }
+
+  /// Whether the producer explicitly aborted the stream.
+  #[inline]
+  pub(crate) fn is_tx_aborted(&self) -> bool {
+    self.tx_aborted.get()
+  }
+
+  /// Waits for a producer-initiated abort notification.
+  pub(crate) fn abort_notified(&self) -> impl Future<Output = ()> + '_ {
+    self.abort_notify.notified()
   }
 
   /// Appends one field that will be encoded into the head.
@@ -274,6 +299,16 @@ impl ChunkTx {
   /// Replaces the status encoded into the head.
   pub fn set_status(&self, status: StatusCode) {
     self.head.set_status(status);
+  }
+
+  /// Aborts the streaming response with an error instead of finishing cleanly.
+  ///
+  /// Once called, HTTP/1.1 closes the connection without emitting the
+  /// terminating `0\r\n\r\n` chunk, and HTTP/2 and HTTP/3 reset the stream.
+  /// Any completion callback receives [`StreamOutcome::Aborted`].
+  #[inline]
+  pub fn abort(&self) {
+    self.head.mark_tx_aborted();
   }
 
   /// Releases the response head of a deferred body without waiting.

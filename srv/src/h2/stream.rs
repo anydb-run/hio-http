@@ -18,7 +18,7 @@ use super::{
 #[cfg(feature = "compress")]
 use crate::compress::{StreamCoder, compress_body, concat_li, stream_coder};
 use crate::{
-  body::{StreamBody, StreamDoneGuard, StreamOutcome, buffer_until_release},
+  body::{DeferredHead, StreamBody, StreamDoneGuard, StreamOutcome, buffer_until_release},
   http::{HeaderLi, RespCompress, StatusCode, clamp_status},
   response::{Body, Response},
 };
@@ -40,11 +40,22 @@ pub(super) async fn write_response(
 ) {
   #[cfg(feature = "compress")]
   let comp = resp.compress_override().unwrap_or(comp);
-  let (status, mut header_li, body, no_compress) = resp.into_head_body();
+  let (status, mut header_li, body, no_compress, empty_len) = resp.into_head_body_len();
   let status = clamp_status(status);
   let comp = comp.with_no_compress(no_compress);
   match body {
-    Body::Empty => buffered(shared, slot, status, header_li, None, is_head).await,
+    Body::Empty => {
+      let head_len = if is_head { empty_len } else { None };
+      buffered(
+        shared,
+        slot,
+        status,
+        header_li,
+        BufBody::Empty(head_len),
+        is_head,
+      )
+      .await;
+    }
     Body::Buf(buf) => {
       #[cfg(feature = "compress")]
       let buf = if is_head || status.is_bodyless() {
@@ -52,7 +63,15 @@ pub(super) async fn write_response(
       } else {
         compress_body(status, is_head, &mut header_li, buf, comp)
       };
-      buffered(shared, slot, status, header_li, Some(buf), is_head).await
+      buffered(
+        shared,
+        slot,
+        status,
+        header_li,
+        BufBody::Payload(buf),
+        is_head,
+      )
+      .await;
     }
     Body::Stream(body) => {
       streaming(
@@ -72,19 +91,25 @@ pub(super) async fn write_response(
   finish_stream(shared, slot);
 }
 
+/// Payload shape for a buffered HTTP/2 response.
+enum BufBody {
+  Empty(Option<u64>),
+  Payload(LocalBuf),
+}
+
 /// Writes a response whose body is already complete.
 async fn buffered(
   shared: &Rc<Shared>,
   slot: &Rc<StreamSlot>,
   status: StatusCode,
   header_li: HeaderLi,
-  body: Option<LocalBuf>,
+  body: BufBody,
   is_head: bool,
 ) {
   let bodyless = is_head || status.is_bodyless();
   let (content_len, payload) = match body {
-    None => (Some(0), None),
-    Some(buf) => (Some(buf.len() as u64), Some(buf)),
+    BufBody::Empty(len) => (Some(len.unwrap_or(0)), None),
+    BufBody::Payload(buf) => (Some(buf.len() as u64), Some(buf)),
   };
   let end = bodyless || payload.as_ref().is_none_or(LocalBuf::is_empty);
   if !queue_head(shared, slot, status, &header_li, content_len, end) {
@@ -146,6 +171,11 @@ async fn streaming(
     deferred.apply(&mut status, &mut header_li);
     status = clamp_status(status);
     done_guard.set_status(status);
+    if deferred.is_tx_aborted() {
+      reset_aborted_stream(shared, slot);
+      done_guard.finish(StreamOutcome::Aborted);
+      return;
+    }
     // With every sender gone the complete body is buffered: send it as one
     // `DATA` frame with an exact `content-length` instead of a stream.
     #[cfg(feature = "compress")]
@@ -174,6 +204,11 @@ async fn streaming(
       return;
     }
   }
+  if deferred.is_tx_aborted() {
+    reset_aborted_stream(shared, slot);
+    done_guard.finish(StreamOutcome::Aborted);
+    return;
+  }
   let bodyless = is_head || status.is_bodyless();
   #[cfg(feature = "compress")]
   let mut coder = stream_coder(status, is_head, &mut header_li, comp);
@@ -189,14 +224,34 @@ async fn streaming(
   }
   #[cfg(feature = "compress")]
   if let Some(coder) = coder.as_mut() {
-    if stream_compressed(shared, slot, coder, &mut pending, &mut rx, &mut done_guard).await {
+    if stream_compressed(
+      shared,
+      slot,
+      &deferred,
+      CompressStream {
+        coder,
+        pending: &mut pending,
+        rx: &mut rx,
+      },
+      &mut done_guard,
+    )
+    .await
+    {
       done_guard.finish(StreamOutcome::Completed);
     } else {
+      if deferred.is_tx_aborted() {
+        reset_aborted_stream(shared, slot);
+      }
       done_guard.finish(StreamOutcome::Aborted);
     }
     return;
   }
   for data in pending.drain(..) {
+    if deferred.is_tx_aborted() {
+      reset_aborted_stream(shared, slot);
+      done_guard.finish(StreamOutcome::Aborted);
+      return;
+    }
     if data.is_empty() {
       continue;
     }
@@ -212,10 +267,25 @@ async fn streaming(
       done_guard.finish(StreamOutcome::Aborted);
       return;
     }
+    if deferred.is_tx_aborted() {
+      reset_aborted_stream(shared, slot);
+      done_guard.finish(StreamOutcome::Aborted);
+      return;
+    }
     let seen = slot.gate.ver();
-    match select(slot.gate.wait(seen), rx.recv()).await {
-      Either::Left(()) => {}
-      Either::Right(Some(data)) => {
+    match select(
+      deferred.abort_notified(),
+      select(slot.gate.wait(seen), rx.recv()),
+    )
+    .await
+    {
+      Either::Left(()) => {
+        reset_aborted_stream(shared, slot);
+        done_guard.finish(StreamOutcome::Aborted);
+        return;
+      }
+      Either::Right(Either::Left(())) => {}
+      Either::Right(Either::Right(Some(data))) => {
         if data.is_empty() {
           continue;
         }
@@ -226,8 +296,13 @@ async fn streaming(
         }
         done_guard.add_byte(len);
       }
-      Either::Right(None) => break,
+      Either::Right(Either::Right(None)) => break,
     }
+  }
+  if deferred.is_tx_aborted() {
+    reset_aborted_stream(shared, slot);
+    done_guard.finish(StreamOutcome::Aborted);
+    return;
   }
   let outcome = if !slot.extra.aborted.get() && send_data(shared, slot, LocalBuf::new(), true).await
   {
@@ -238,46 +313,77 @@ async fn streaming(
   done_guard.finish(outcome);
 }
 
+/// Resets an HTTP/2 stream aborted by the streaming response producer.
+fn reset_aborted_stream(shared: &Rc<Shared>, slot: &Rc<StreamSlot>) {
+  let mut st = shared.state.borrow_mut();
+  if !st.closed && !slot.extra.aborted.get() {
+    st.out
+      .push_frame(FRAME_RST_STREAM, 0, slot.id, &CODE_INTERNAL.to_be_bytes());
+    slot.extra.abort();
+    drop(st);
+    shared.write_gate.bump();
+  }
+}
+
+/// Borrowed state of a compressed HTTP/2 streaming response.
+#[cfg(feature = "compress")]
+struct CompressStream<'a> {
+  coder: &'a mut StreamCoder,
+  pending: &'a mut Vec<LocalBuf>,
+  rx: &'a mut Receiver<LocalBuf>,
+}
+
 /// Drains the channel after every chunk, sync-flushes and writes the result.
 #[cfg(feature = "compress")]
 async fn stream_compressed(
   shared: &Rc<Shared>,
   slot: &Rc<StreamSlot>,
-  coder: &mut StreamCoder,
-  pending: &mut Vec<LocalBuf>,
-  rx: &mut Receiver<LocalBuf>,
+  deferred: &DeferredHead,
+  state: CompressStream<'_>,
   done_guard: &mut StreamDoneGuard,
 ) -> bool {
-  for data in pending.drain(..) {
-    if !data.is_empty() && coder.push(data.as_slice()).is_err() {
+  for data in state.pending.drain(..) {
+    if deferred.is_tx_aborted() {
+      return false;
+    }
+    if !data.is_empty() && state.coder.push(data.as_slice()).is_err() {
       return false;
     }
   }
-  if !flush_coder(shared, slot, coder, done_guard).await {
+  if !flush_coder(shared, slot, state.coder, done_guard).await {
     return false;
   }
   loop {
-    if slot.extra.aborted.get() {
+    if slot.extra.aborted.get() || deferred.is_tx_aborted() {
       return false;
     }
     let seen = slot.gate.ver();
-    match select(slot.gate.wait(seen), rx.recv()).await {
-      Either::Left(()) => {}
-      Either::Right(Some(data)) => {
-        if !data.is_empty() && coder.push(data.as_slice()).is_err() {
+    match select(
+      deferred.abort_notified(),
+      select(slot.gate.wait(seen), state.rx.recv()),
+    )
+    .await
+    {
+      Either::Left(()) => return false,
+      Either::Right(Either::Left(())) => {}
+      Either::Right(Either::Right(Some(data))) => {
+        if !data.is_empty() && state.coder.push(data.as_slice()).is_err() {
           return false;
         }
-        if coder.drain_ready(rx).is_err() {
+        if state.coder.drain_ready(state.rx).is_err() {
           return false;
         }
-        if !flush_coder(shared, slot, coder, done_guard).await {
+        if !flush_coder(shared, slot, state.coder, done_guard).await {
           return false;
         }
       }
-      Either::Right(None) => break,
+      Either::Right(Either::Right(None)) => break,
     }
   }
-  let Ok(tail) = coder.finish() else {
+  if deferred.is_tx_aborted() {
+    return false;
+  }
+  let Ok(tail) = state.coder.finish() else {
     return false;
   };
   if !tail.is_empty() {

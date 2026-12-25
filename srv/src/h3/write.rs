@@ -9,14 +9,14 @@
 
 use hio_buf::LocalBuf;
 use hio_exec::{Either, select};
-use hio_h3::{HeaderField, ResponseHead, ResponseWriter};
+use hio_h3::{HeaderField, ResponseHead, ResponseWriter, code as h3_code};
 use hio_sync::mpsc::Receiver;
 use itoa::Buffer;
 
 #[cfg(feature = "compress")]
 use crate::compress::{StreamCoder, compress_body, concat_li, stream_coder};
 use crate::{
-  body::{StreamBody, StreamDoneGuard, StreamOutcome, buffer_until_release},
+  body::{DeferredHead, StreamBody, StreamDoneGuard, StreamOutcome, buffer_until_release},
   http::{HeaderLi, RespCompress, StatusCode, clamp_status, keep_response_field},
   response::{Body, Response},
 };
@@ -30,12 +30,13 @@ pub(crate) async fn write_response(
 ) {
   #[cfg(feature = "compress")]
   let comp = resp.compress_override().unwrap_or(comp);
-  let (status, mut header_li, body, no_compress) = resp.into_head_body();
+  let (status, mut header_li, body, no_compress, empty_len) = resp.into_head_body_len();
   let status = clamp_status(status);
   let comp = comp.with_no_compress(no_compress);
   match body {
     Body::Empty => {
-      let head = build_head(status, &header_li, Some(0));
+      let head_len = if is_head { empty_len.unwrap_or(0) } else { 0 };
+      let head = build_head(status, &header_li, Some(head_len));
       let _ = writer.write_head(head, true).await;
     }
     Body::Buf(buf) => {
@@ -61,6 +62,7 @@ pub(crate) async fn write_response(
       }
       let StreamBody {
         mut rx,
+        head,
         close_guard: _close_guard,
         done_hook,
         ..
@@ -72,11 +74,12 @@ pub(crate) async fn write_response(
           status,
           header_li: &mut header_li,
           is_head,
+          comp,
         },
+        &head,
         Vec::new(),
         &mut rx,
         &mut done_guard,
-        comp,
       )
       .await;
     }
@@ -112,6 +115,11 @@ async fn write_deferred(
   deferred.apply(&mut status, &mut header_li);
   let status = clamp_status(status);
   done_guard.set_status(status);
+  if deferred.is_tx_aborted() {
+    let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
+    done_guard.finish(StreamOutcome::Aborted);
+    return;
+  }
   // Every sender already dropped: send the whole body with an exact length.
   #[cfg(feature = "compress")]
   if deferred.tx_cnt() == 0 {
@@ -146,11 +154,12 @@ async fn write_deferred(
       status,
       header_li: &mut header_li,
       is_head,
+      comp,
     },
+    &deferred,
     pending_li,
     &mut rx,
     &mut done_guard,
-    comp,
   )
   .await;
 }
@@ -160,22 +169,29 @@ struct H3HeadSpec<'a> {
   status: StatusCode,
   header_li: &'a mut HeaderLi,
   is_head: bool,
+  comp: RespCompress,
 }
 
 /// Writes the HTTP/3 response head, buffered early chunks and remaining stream.
 async fn write_h3_stream(
   writer: &ResponseWriter,
   spec: H3HeadSpec<'_>,
+  deferred: &DeferredHead,
   pending_li: Vec<LocalBuf>,
   rx: &mut Receiver<LocalBuf>,
   done_guard: &mut StreamDoneGuard,
-  comp: RespCompress,
 ) {
   let H3HeadSpec {
     status,
     header_li,
     is_head,
+    comp,
   } = spec;
+  if deferred.is_tx_aborted() {
+    let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
+    done_guard.finish(StreamOutcome::Aborted);
+    return;
+  }
   let bodyless = is_head || status.is_bodyless();
   #[cfg(feature = "compress")]
   let mut coder = stream_coder(status, is_head, header_li, comp);
@@ -197,11 +213,16 @@ async fn write_h3_stream(
   }
   #[cfg(feature = "compress")]
   if let Some(coder) = coder.as_mut() {
-    let outcome = stream_compressed(writer, coder, pending_li, rx, done_guard).await;
+    let outcome = stream_compressed(writer, deferred, coder, pending_li, rx, done_guard).await;
     done_guard.finish(outcome);
     return;
   }
   for data in pending_li {
+    if deferred.is_tx_aborted() {
+      let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
+      done_guard.finish(StreamOutcome::Aborted);
+      return;
+    }
     if data.is_empty() {
       continue;
     }
@@ -212,7 +233,7 @@ async fn write_h3_stream(
     }
     done_guard.add_byte(len);
   }
-  stream_chunk_li(writer, rx, done_guard).await;
+  stream_chunk_li(writer, deferred, rx, done_guard).await;
 }
 
 /// Drains the channel after every chunk, sync-flushes and writes the result.
@@ -222,12 +243,17 @@ async fn write_h3_stream(
 #[cfg(feature = "compress")]
 async fn stream_compressed(
   writer: &ResponseWriter,
+  deferred: &DeferredHead,
   coder: &mut StreamCoder,
   pending_li: Vec<LocalBuf>,
   rx: &mut Receiver<LocalBuf>,
   done_guard: &mut StreamDoneGuard,
 ) -> StreamOutcome {
   for data in pending_li {
+    if deferred.is_tx_aborted() {
+      let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
+      return StreamOutcome::Aborted;
+    }
     if !data.is_empty() && coder.push(data.as_slice()).is_err() {
       return StreamOutcome::IoErr;
     }
@@ -236,10 +262,23 @@ async fn stream_compressed(
     return StreamOutcome::IoErr;
   }
   loop {
-    match select(writer.stopped(), rx.recv()).await {
-      Either::Left(_) => return StreamOutcome::Aborted,
-      Either::Right(None) => break,
-      Either::Right(Some(data)) => {
+    if deferred.is_tx_aborted() {
+      let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
+      return StreamOutcome::Aborted;
+    }
+    match select(
+      deferred.abort_notified(),
+      select(writer.stopped(), rx.recv()),
+    )
+    .await
+    {
+      Either::Left(()) => {
+        let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
+        return StreamOutcome::Aborted;
+      }
+      Either::Right(Either::Left(_)) => return StreamOutcome::Aborted,
+      Either::Right(Either::Right(None)) => break,
+      Either::Right(Either::Right(Some(data))) => {
         if !data.is_empty() && coder.push(data.as_slice()).is_err() {
           return StreamOutcome::IoErr;
         }
@@ -251,6 +290,10 @@ async fn stream_compressed(
         }
       }
     }
+  }
+  if deferred.is_tx_aborted() {
+    let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
+    return StreamOutcome::Aborted;
   }
   let Ok(tail) = coder.finish() else {
     return StreamOutcome::IoErr;
@@ -296,16 +339,37 @@ async fn flush_coder(
 /// Forwards every chunk until the stream ends or the peer stops it.
 async fn stream_chunk_li(
   writer: &ResponseWriter,
+  deferred: &DeferredHead,
   rx: &mut Receiver<LocalBuf>,
   done_guard: &mut StreamDoneGuard,
 ) {
   loop {
-    match select(writer.stopped(), rx.recv()).await {
-      Either::Left(_) => {
+    if deferred.is_tx_aborted() {
+      let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
+      done_guard.finish(StreamOutcome::Aborted);
+      return;
+    }
+    match select(
+      deferred.abort_notified(),
+      select(writer.stopped(), rx.recv()),
+    )
+    .await
+    {
+      Either::Left(()) => {
+        let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
         done_guard.finish(StreamOutcome::Aborted);
         return;
       }
-      Either::Right(None) => {
+      Either::Right(Either::Left(_)) => {
+        done_guard.finish(StreamOutcome::Aborted);
+        return;
+      }
+      Either::Right(Either::Right(None)) => {
+        if deferred.is_tx_aborted() {
+          let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
+          done_guard.finish(StreamOutcome::Aborted);
+          return;
+        }
         let outcome = if writer.finish().is_ok() {
           StreamOutcome::Completed
         } else {
@@ -314,7 +378,7 @@ async fn stream_chunk_li(
         done_guard.finish(outcome);
         return;
       }
-      Either::Right(Some(data)) => {
+      Either::Right(Either::Right(Some(data))) => {
         if data.is_empty() {
           continue;
         }

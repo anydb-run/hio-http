@@ -8,8 +8,8 @@ mod lifecycle;
 mod pump;
 mod state;
 
+pub(crate) use self::dispatch::Shared;
 pub(super) use self::{
-  dispatch::Shared,
   pump::{control, read_pump, wait_closed},
   state::StreamSlot,
 };

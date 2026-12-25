@@ -30,7 +30,7 @@ use crate::{
   server::{App, CONN_TARGET},
 };
 
-mod conn;
+pub(crate) mod conn;
 pub(crate) mod head;
 mod stream;
 
@@ -59,6 +59,8 @@ pub(crate) struct H2Cfg {
   pub(crate) head_timeout: Duration,
   /// Total receive budget per request body.
   pub(crate) body_timeout: Duration,
+  /// Stream non-empty request bodies via [`crate::ReqBody`] instead of buffering.
+  pub(crate) stream_body: bool,
   /// Response compression tuning.
   #[cfg(feature = "compress")]
   pub(crate) compress: CompressCfg,

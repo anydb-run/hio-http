@@ -32,6 +32,8 @@ pub struct Response {
   header_li: HeaderLi,
   /// Response body.
   body: Body,
+  /// Explicit `Content-Length` advertised for a `HEAD` response without allocating a body.
+  empty_len: Option<u64>,
   /// Whether the writer must leave the body uncompressed.
   no_compress: bool,
   /// Route-level compression policy that overrides `SrvCfg` for this response.
@@ -47,6 +49,7 @@ impl Response {
       status,
       header_li: HeaderLi::new(),
       body: Body::Empty,
+      empty_len: None,
       no_compress: false,
       #[cfg(feature = "compress")]
       compress: None,
@@ -75,6 +78,16 @@ impl Response {
   #[inline]
   pub fn body(mut self, body: impl Into<LocalBuf>) -> Self {
     self.body = Body::Buf(body.into());
+    self.empty_len = None;
+    self
+  }
+
+  /// Drops any body and sets an explicit `Content-Length` for `HEAD` responses
+  /// without allocating a dummy buffer or an empty [`StreamBody`].
+  #[inline]
+  pub fn without_body_content_length(mut self, len: u64) -> Self {
+    self.body = Body::Empty;
+    self.empty_len = Some(len);
     self
   }
 
@@ -101,6 +114,7 @@ impl Response {
   #[inline]
   pub fn stream_body(mut self, body: StreamBody) -> Self {
     self.body = Body::Stream(body);
+    self.empty_len = None;
     self
   }
 
@@ -178,6 +192,7 @@ impl Response {
   #[inline]
   pub(crate) fn set_body(&mut self, body: Body) {
     self.body = body;
+    self.empty_len = None;
   }
 
   /// Takes the response body, leaving an empty one behind.
@@ -229,7 +244,7 @@ impl Response {
   #[inline]
   pub fn body_len(&self) -> Option<u64> {
     match &self.body {
-      Body::Empty => Some(0),
+      Body::Empty => Some(self.empty_len.unwrap_or(0)),
       Body::Buf(buf) => Some(buf.len() as u64),
       Body::Stream(_) => None,
     }
@@ -246,10 +261,16 @@ impl Response {
     self
   }
 
-  /// Splits the response into status, header list and body.
+  /// Splits the response into status, header list, body, compression flag and explicit empty length.
   #[inline]
-  pub(crate) fn into_head_body(self) -> (StatusCode, HeaderLi, Body, bool) {
-    (self.status, self.header_li, self.body, self.no_compress)
+  pub(crate) fn into_head_body_len(self) -> (StatusCode, HeaderLi, Body, bool, Option<u64>) {
+    (
+      self.status,
+      self.header_li,
+      self.body,
+      self.no_compress,
+      self.empty_len,
+    )
   }
 }
 

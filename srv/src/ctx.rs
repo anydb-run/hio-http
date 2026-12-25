@@ -2,7 +2,7 @@
 
 use core::{
   any::Any,
-  cell::Cell,
+  cell::{Cell, RefCell},
   fmt::{Display, Formatter, Result as FmtResult},
   net::{IpAddr, SocketAddr},
 };
@@ -12,8 +12,10 @@ use hio_buf::LocalBuf;
 use smallvec::SmallVec;
 
 use crate::{
+  error::{Result, SrvError},
   h1::RequestHead,
   http::{Method, Version},
+  req_body::ReqBody,
 };
 
 /// Address of the connected peer.
@@ -126,6 +128,8 @@ pub struct Ctx<S> {
   /// nest and shared with every clone so a speculative dispatch can report its
   /// outcome without allocating on the common single-router path.
   matched: Option<Rc<Cell<bool>>>,
+  /// Optional bounded streaming request body, taken once by the matched handler.
+  stream_body: Option<Rc<RefCell<Option<ReqBody>>>>,
 }
 
 impl<S> Ctx<S> {
@@ -141,6 +145,28 @@ impl<S> Ctx<S> {
       attr_li: SmallVec::new(),
       shared_li: SmallVec::new(),
       matched: None,
+      stream_body: None,
+    }
+  }
+
+  /// Builds a context carrying a bounded streaming request body.
+  pub(crate) fn with_stream_body(
+    peer: PeerAddr,
+    head: RequestHead,
+    stream_body: ReqBody,
+    state: Rc<S>,
+  ) -> Self {
+    Self {
+      peer,
+      head,
+      body: LocalBuf::new(),
+      state,
+      strip: 0,
+      param_li: SmallVec::new(),
+      attr_li: SmallVec::new(),
+      shared_li: SmallVec::new(),
+      matched: None,
+      stream_body: Some(Rc::new(RefCell::new(Some(stream_body)))),
     }
   }
 
@@ -209,6 +235,52 @@ impl<S> Ctx<S> {
   #[inline]
   pub const fn body_buf(&self) -> &LocalBuf {
     &self.body
+  }
+
+  /// Returns whether an unconsumed streaming request body is attached.
+  #[inline]
+  pub fn has_stream_body(&self) -> bool {
+    self
+      .stream_body
+      .as_ref()
+      .is_some_and(|slot| slot.borrow().is_some())
+  }
+
+  /// Takes ownership of the streaming request body, returning `None` when the
+  /// server buffered the request or another caller already took it.
+  #[inline]
+  pub fn take_stream_body(&self) -> Option<ReqBody> {
+    self
+      .stream_body
+      .as_ref()
+      .and_then(|slot| slot.borrow_mut().take())
+  }
+
+  /// Declared or buffered byte length of the request body, when known.
+  #[inline]
+  pub fn body_len_hint(&self) -> Option<u64> {
+    if let Some(slot) = &self.stream_body
+      && let Some(body) = slot.borrow().as_ref()
+    {
+      return body.len_hint();
+    }
+    Some(self.body.len() as u64)
+  }
+
+  /// Collects the request body up to `max_len`, whether buffered or streamed.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SrvError::BodyTooLarge`] if the payload exceeds `max_len`, or
+  /// forwards any streaming read failure.
+  pub async fn read_body(&self, max_len: usize) -> Result<LocalBuf> {
+    if let Some(mut stream) = self.take_stream_body() {
+      return stream.read_all(max_len).await;
+    }
+    if self.body.len() > max_len {
+      return Err(SrvError::BodyTooLarge);
+    }
+    Ok(self.body.clone())
   }
 
   /// First value of the field named `name`, compared case-insensitively.
@@ -316,6 +388,7 @@ impl<S> Ctx<S> {
       attr_li: self.attr_li.clone(),
       shared_li: self.shared_li.clone(),
       matched: self.matched.as_ref().map(Rc::clone),
+      stream_body: self.stream_body.as_ref().map(Rc::clone),
     }
   }
 
@@ -333,6 +406,7 @@ impl<S> Ctx<S> {
       attr_li: self.attr_li,
       shared_li: self.shared_li,
       matched: self.matched,
+      stream_body: self.stream_body,
     }
   }
 
@@ -357,6 +431,7 @@ impl<S> Clone for Ctx<S> {
       attr_li: self.attr_li.clone(),
       shared_li: self.shared_li.clone(),
       matched: self.matched.as_ref().map(Rc::clone),
+      stream_body: self.stream_body.as_ref().map(Rc::clone),
     }
   }
 }

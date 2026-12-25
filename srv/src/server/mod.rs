@@ -78,6 +78,9 @@ pub struct SrvCfg {
   pub drain_timeout: Duration,
   /// Concurrent requests per HTTP/2 or HTTP/3 connection.
   pub max_stream_limit: u32,
+  /// When `true`, hands non-empty request bodies to handlers via [`crate::ReqBody`]
+  /// instead of buffering the entire payload on the heap before dispatch.
+  pub stream_body: bool,
   /// Response compression and request decompression tuning.
   #[cfg(feature = "compress")]
   pub compress: CompressCfg,
@@ -98,6 +101,7 @@ impl SrvCfg {
       head_timeout: DEFAULT_HEAD_TIMEOUT,
       drain_timeout: DEFAULT_DRAIN_TIMEOUT,
       max_stream_limit: DEFAULT_MAX_STREAM_LIMIT,
+      stream_body: false,
       #[cfg(feature = "compress")]
       compress: CompressCfg::new(),
     }
@@ -170,6 +174,13 @@ impl SrvCfg {
   #[inline]
   pub const fn with_max_stream_limit(mut self, cnt: u32) -> Self {
     self.max_stream_limit = cnt;
+    self
+  }
+
+  /// Enables bounded streaming request bodies ([`crate::Ctx::take_stream_body`]).
+  #[inline]
+  pub const fn with_stream_body(mut self, enabled: bool) -> Self {
+    self.stream_body = enabled;
     self
   }
 

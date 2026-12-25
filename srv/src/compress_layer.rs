@@ -286,14 +286,19 @@ fn encode_stream<C: CodecStack>(
     loop {
       // `close_notified` is edge triggered, so a writer that already dropped the
       // body must be seen before the next wait.
-      if watch.is_closed() {
+      if watch.is_closed() || watch.is_tx_aborted() {
         return;
       }
-      let chunk = match select(watch.close_notified(), inner_rx.recv()).await {
-        // The peer went away: drop `inner_rx` and the encoder so the producer
-        // observes a closed channel instead of blocking on a dead connection.
-        Either::Left(()) => return,
-        Either::Right(chunk) => chunk,
+      let chunk = match select(
+        watch.abort_notified(),
+        select(watch.close_notified(), inner_rx.recv()),
+      )
+      .await
+      {
+        // The peer went away or the producer aborted: stop immediately without
+        // encoding trailers so downstream writers observe the abort.
+        Either::Left(()) | Either::Right(Either::Left(())) => return,
+        Either::Right(Either::Right(chunk)) => chunk,
       };
       let Some(chunk) = chunk else { break };
       if enc.push(chunk.as_slice(), &mut out).is_err() {

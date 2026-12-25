@@ -1,7 +1,7 @@
 //! Stream, connection and header-block state of one HTTP/2 connection.
 
 use core::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 use hio_buf::LocalBufMut;
 use hio_h2::mux::{
@@ -11,7 +11,7 @@ use hio_h2::mux::{
 use hio_sync::GateGuardOwned;
 use ihash::{HashMap, HashMapExt};
 
-use crate::h1::RequestHead;
+use crate::{error::SrvError, h1::RequestHead, req_body::H2BodyQueue};
 
 /// Request payload state of one stream.
 pub(crate) struct ServerSide {
@@ -21,6 +21,10 @@ pub(crate) struct ServerSide {
   pub(crate) head: RefCell<Option<RequestHead>>,
   /// Collected request body.
   pub(crate) body: RefCell<LocalBufMut>,
+  /// Flow-controlled streaming request queue when `SrvCfg::stream_body` is set.
+  pub(crate) req_queue: RefCell<Option<Rc<H2BodyQueue>>>,
+  /// Cumulative decoded payload bytes received on this stream.
+  pub(crate) recv_bytes: Cell<usize>,
   /// Declared `content-length`, if any.
   pub(crate) content_len: Cell<Option<u64>>,
   /// Whether the peer ended its side.
@@ -36,6 +40,8 @@ impl ServerSide {
       _permit: permit,
       head: RefCell::new(None),
       body: RefCell::new(LocalBufMut::new()),
+      req_queue: RefCell::new(None),
+      recv_bytes: Cell::new(0),
       content_len: Cell::new(None),
       remote_end: Cell::new(false),
       aborted: Cell::new(false),
@@ -46,6 +52,9 @@ impl ServerSide {
   pub(crate) fn abort(&self) {
     self.aborted.set(true);
     self.body.borrow_mut().clear();
+    if let Some(queue) = self.req_queue.borrow_mut().take() {
+      queue.fail(SrvError::UnexpectedEof);
+    }
   }
 }
 

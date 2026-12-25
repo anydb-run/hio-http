@@ -1,10 +1,10 @@
 //! Per-connection HTTP/1.1, HTTP/2 upgrade, and TLS dispatch helpers.
 
-use core::net::SocketAddr;
+use core::{cell::Cell, net::SocketAddr, pin::pin, time::Duration};
 use std::rc::Rc;
 
 use hio_buf::{LocalBuf, LocalBufMut, WriteRentExt};
-use hio_exec::{Either, select, timeout};
+use hio_exec::{Deadline, Either, select, timeout, timeout_at as exec_timeout_at, try_now_ns};
 use hio_tcp::TcpStream;
 #[cfg(feature = "tls")]
 use hio_tls::TlsAcceptor;
@@ -26,7 +26,8 @@ use crate::{
   h1::{BodyMode, H1Cfg, H1Conn, RequestHead},
   http::{RespCompress, StatusCode, Version},
   layer::Service,
-  server::{CONN_TARGET, ConnEnv, wait_shutdown},
+  req_body::{REQ_STREAM_CAP, REQ_STREAM_CHUNK_MAX, ReqBody, ReqBodyTx},
+  server::{CONN_TARGET, ConnEnv, dur_to_ns, wait_shutdown},
   write::{RespMeta, write_response},
 };
 
@@ -195,6 +196,7 @@ fn h2cfg(cfg: &SrvCfg) -> H2Cfg {
     read_timeout: cfg.read_timeout,
     head_timeout: cfg.head_timeout,
     body_timeout: cfg.body_timeout,
+    stream_body: cfg.stream_body,
     #[cfg(feature = "compress")]
     compress: cfg.compress,
   }
@@ -234,50 +236,99 @@ where
     }
     let is_head = head.method().is_head();
     let req_keep = head.keep_alive();
-    let body = match timeout(env.cfg.body_timeout, conn.read_body(env.cfg.max_body_len))
-      .await
-      .unwrap_or(Err(SrvError::Timeout))
-    {
-      Ok(body) => body,
-      Err(err) => {
-        if matches!(err, SrvError::Timeout) {
-          warn!(target: CONN_TARGET, "h1 body timeout peer={peer}: {err}");
-        } else if SrvError::is_client_error(&err) {
-          warn!(target: CONN_TARGET, "h1 bad body peer={peer}: {err}");
-        } else {
-          debug!(target: CONN_TARGET, "h1 body read closed peer={peer}: {err}");
-        }
-        if SrvError::is_client_error(&err) {
-          respond_error(conn.io_mut(), err.status(), version).await;
-        }
-        return Ok(());
-      }
-    };
-    #[cfg(feature = "compress")]
-    let body = match decompress_request_body(&head, body, env.cfg.compress, env.cfg.max_body_len) {
-      Ok(body) => body,
-      Err(err) => {
-        warn!(target: CONN_TARGET, "h1 body decode peer={peer}: {err:?}");
-        respond_error(conn.io_mut(), err.status(), version).await;
-        return Ok(());
-      }
-    };
     #[cfg(feature = "compress")]
     let compress = RespCompress::for_head(&head, env.cfg.compress);
     #[cfg(not(feature = "compress"))]
     let compress = RespCompress::default();
-    let ctx = Ctx::new(
-      PeerAddr::new(peer),
-      head,
-      body,
-      Rc::clone(&env.router.state),
-    );
-    let resp = env.router.call(ctx, env.alt_svc).await;
+    let (resp, body_drained) = if env.cfg.stream_body {
+      if let BodyMode::Length(len) = conn.body_mode()
+        && len > env.cfg.max_body_len as u64
+      {
+        warn!(target: CONN_TARGET, "h1 bad body peer={peer}: body too large");
+        respond_error(conn.io_mut(), StatusCode::PAYLOAD_TOO_LARGE, version).await;
+        return Ok(());
+      }
+      if matches!(conn.body_mode(), BodyMode::Empty | BodyMode::Length(0)) {
+        if let Err(err) = conn.read_body(0).await {
+          debug!(target: CONN_TARGET, "h1 empty body closed peer={peer}: {err}");
+          return Ok(());
+        }
+        let ctx = Ctx::with_stream_body(
+          PeerAddr::new(peer),
+          head,
+          ReqBody::empty(),
+          Rc::clone(&env.router.state),
+        );
+        (env.router.call(ctx, env.alt_svc).await, true)
+      } else {
+        let len_hint = match conn.body_mode() {
+          BodyMode::Length(n) => Some(n),
+          _ => None,
+        };
+        let (tx, req_body) = ReqBody::channel(REQ_STREAM_CAP, len_hint);
+        let ctx = Ctx::with_stream_body(
+          PeerAddr::new(peer),
+          head,
+          req_body,
+          Rc::clone(&env.router.state),
+        );
+        let drained = Cell::new(false);
+        let mut pump = pin!(pump_h1_req_body(
+          &mut conn,
+          tx,
+          env.cfg.max_body_len,
+          env.cfg.body_timeout,
+          &drained,
+        ));
+        let mut fut = pin!(env.router.call(ctx, env.alt_svc));
+        match select(&mut pump, &mut fut).await {
+          Either::Left(_) => (fut.await, drained.get()),
+          Either::Right(resp) => (resp, drained.get()),
+        }
+      }
+    } else {
+      let body = match timeout(env.cfg.body_timeout, conn.read_body(env.cfg.max_body_len))
+        .await
+        .unwrap_or(Err(SrvError::Timeout))
+      {
+        Ok(body) => body,
+        Err(err) => {
+          if matches!(err, SrvError::Timeout) {
+            warn!(target: CONN_TARGET, "h1 body timeout peer={peer}: {err}");
+          } else if SrvError::is_client_error(&err) {
+            warn!(target: CONN_TARGET, "h1 bad body peer={peer}: {err}");
+          } else {
+            debug!(target: CONN_TARGET, "h1 body read closed peer={peer}: {err}");
+          }
+          if SrvError::is_client_error(&err) {
+            respond_error(conn.io_mut(), err.status(), version).await;
+          }
+          return Ok(());
+        }
+      };
+      #[cfg(feature = "compress")]
+      let body = match decompress_request_body(&head, body, env.cfg.compress, env.cfg.max_body_len)
+      {
+        Ok(body) => body,
+        Err(err) => {
+          warn!(target: CONN_TARGET, "h1 body decode peer={peer}: {err:?}");
+          respond_error(conn.io_mut(), err.status(), version).await;
+          return Ok(());
+        }
+      };
+      let ctx = Ctx::new(
+        PeerAddr::new(peer),
+        head,
+        body,
+        Rc::clone(&env.router.state),
+      );
+      (env.router.call(ctx, env.alt_svc).await, true)
+    };
     let meta = RespMeta {
       version,
       is_head,
       req_keep_alive: req_keep,
-      keep_alive: env.cfg.keep_alive,
+      keep_alive: env.cfg.keep_alive && body_drained,
       compress,
     };
     let keep = match write_response(conn.io_mut(), resp, meta).await {
@@ -397,4 +448,62 @@ async fn respond_error<I: AsyncWriteRent>(io: &mut I, status: StatusCode, versio
   out.put_slice(status.reason().as_bytes());
   out.put_slice(b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
   let _ = io.write_all(out.freeze()).await;
+}
+
+/// Streams HTTP/1.1 body chunks into `tx` with bounded memory and timeout.
+async fn pump_h1_req_body<I>(
+  conn: &mut H1Conn<I>,
+  tx: ReqBodyTx,
+  max_len: usize,
+  body_timeout: Duration,
+  drained: &Cell<bool>,
+) where
+  I: AsyncReadRent + AsyncWriteRentVec,
+{
+  let deadline = try_now_ns()
+    .ok()
+    .map(|now| now.saturating_add(dur_to_ns(body_timeout)));
+  let mut total: usize = 0;
+  loop {
+    let chunk_res = match deadline.and_then(|d| try_now_ns().ok().map(|n| (d, n))) {
+      Some((dl, now)) => {
+        if now >= dl {
+          Err(SrvError::Timeout)
+        } else {
+          match exec_timeout_at(Deadline::Ns(dl), conn.read_body_chunk()).await {
+            Ok(res) => res,
+            Err(_) => Err(SrvError::Timeout),
+          }
+        }
+      }
+      None => conn.read_body_chunk().await,
+    };
+    let buf = match chunk_res {
+      Ok(Some(chunk)) => {
+        let take = chunk.len().min(REQ_STREAM_CHUNK_MAX);
+        if take > max_len.saturating_sub(total) {
+          tx.fail(SrvError::BodyTooLarge);
+          return;
+        }
+        total += take;
+        let out = LocalBuf::copy_from_slice(&chunk[..take]);
+        conn.consume_body(take);
+        out
+      }
+      Ok(None) => {
+        drained.set(true);
+        return;
+      }
+      Err(err) => {
+        tx.fail(err);
+        return;
+      }
+    };
+    if buf.is_empty() {
+      continue;
+    }
+    if tx.send(Ok(buf)).await.is_err() {
+      return;
+    }
+  }
 }
