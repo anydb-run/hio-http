@@ -19,6 +19,29 @@ use crate::{
   stream::{FrameReader, STREAM_CONTROL, STREAM_PUSH, STREAM_QPACK_DECODER, STREAM_QPACK_ENCODER},
 };
 
+/// Maximum concurrent unidirectional stream type-read tasks per connection.
+const MAX_UNI_ACTIVE: usize = 32;
+/// Maximum concurrent unknown unidirectional streams drained concurrently.
+const MAX_DRAIN_ACTIVE: usize = 16;
+
+/// Drops `uni_active` when a `uni_task` exits on any return path.
+struct UniGuard(Rc<H3Shared>);
+
+impl Drop for UniGuard {
+  fn drop(&mut self) {
+    self.0.state.borrow_mut().uni_active -= 1;
+  }
+}
+
+/// Drops `drain_active` when a `drain_stream` task exits on any return path.
+struct DrainGuard(Rc<H3Shared>);
+
+impl Drop for DrainGuard {
+  fn drop(&mut self) {
+    self.0.state.borrow_mut().drain_active -= 1;
+  }
+}
+
 /// Kind of one peer unidirectional stream.
 enum UniKind {
   /// Control stream.
@@ -52,6 +75,19 @@ pub(super) async fn uni_acceptor(
       }
       Either::Right(()) => break,
     };
+    let allowed = {
+      let mut state = shared.state.borrow_mut();
+      if !state.stopping && state.uni_active < MAX_UNI_ACTIVE {
+        state.uni_active += 1;
+        true
+      } else {
+        false
+      }
+    };
+    if !allowed {
+      let _ = recv.stop_sending(code::H3_NO_ERROR);
+      continue;
+    }
     spawn_local(uni_task(
       conn.clone(),
       shared.clone(),
@@ -63,6 +99,7 @@ pub(super) async fn uni_acceptor(
 
 /// Reads one unidirectional stream type and dispatches the stream.
 async fn uni_task(conn: QuicConn, shared: Rc<H3Shared>, mut reader: FrameReader) {
+  let _guard = UniGuard(Rc::clone(&shared));
   // The stop broadcast wakes only waiters already parked; a task spawned just
   // before `stop()` must observe the flag before it registers.
   if shared.state.borrow().stopping {
@@ -131,7 +168,20 @@ async fn uni_task(conn: QuicConn, shared: Rc<H3Shared>, mut reader: FrameReader)
       spawn_local(qpack_stream_reader(conn, shared, reader, false)).detach();
     }
     Ok(UniKind::Other) => {
-      spawn_local(drain_stream(reader)).detach();
+      let allowed = {
+        let mut state = shared.state.borrow_mut();
+        if !state.stopping && state.drain_active < MAX_DRAIN_ACTIVE {
+          state.drain_active += 1;
+          true
+        } else {
+          false
+        }
+      };
+      if allowed {
+        spawn_local(drain_stream(shared, reader)).detach();
+      } else {
+        let _ = reader.recv().stop_sending(code::H3_NO_ERROR);
+      }
     }
     Err((code, reason)) => shared.fail(&conn, &Error::h3(code, reason)),
   }
@@ -429,11 +479,22 @@ async fn qpack_stream_reader(
   }
 }
 
-/// Reads and discards one unknown unidirectional stream.
-async fn drain_stream(mut reader: FrameReader) {
-  while let Ok(data) = reader.read_some(QPACK_READ_CHUNK).await {
-    if data.is_empty() {
+/// Reads and discards one unknown unidirectional stream until EOF or connection stop.
+async fn drain_stream(shared: Rc<H3Shared>, mut reader: FrameReader) {
+  let _guard = DrainGuard(Rc::clone(&shared));
+  loop {
+    if shared.state.borrow().stopping {
       break;
     }
+    match select(
+      reader.read_some(QPACK_READ_CHUNK),
+      shared.accept_stop.notified(),
+    )
+    .await
+    {
+      Either::Left(Ok(data)) if !data.is_empty() => {}
+      Either::Left(Ok(_)) | Either::Left(Err(_)) | Either::Right(()) => break,
+    }
   }
+  let _ = reader.recv().stop_sending(code::H3_NO_ERROR);
 }

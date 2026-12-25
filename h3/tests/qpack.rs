@@ -747,3 +747,37 @@ fn literal_name_decode_waits_for_complete_value() {
     Err(Error::Qpack("invalid huffman string"))
   ));
 }
+
+#[test]
+fn feed_encoder_rejects_oversized_incomplete_and_accepts_large_valid_batch() {
+  // 1. Oversized incomplete instruction on empty buffer is rejected immediately.
+  let mut dec = QpackDecoder::new(4096, 8, 128, 64 * 1024);
+  let huge_bad = vec![0x7f; 2 * 1024 * 1024 + 128];
+  assert!(matches!(dec.feed_encoder(&huge_bad), Err(Error::Qpack(_))));
+
+  // 2. Split instruction whose continuation pushes a single instruction past ENCODER_INBUF_MAX
+  // is rejected without buffering past the ceiling.
+  let mut dec_split = QpackDecoder::new(4096, 8, 128, 64 * 1024);
+  dec_split
+    .feed_encoder(&[0x40 | 5, b'x', b'-', b'k', b'e', b'y', 0x64, b'a'])
+    .expect("incomplete literal prefix fits in inbuf");
+  assert!(matches!(
+    dec_split.feed_encoder(&huge_bad),
+    Err(Error::Qpack(_))
+  ));
+
+  // 3. A large slice of small complete instructions (> ENCODER_INBUF_MAX total) parses cleanly.
+  let mut dec_ok = QpackDecoder::new(4096, 8, 128, 64 * 1024);
+  let mut batch = Vec::new();
+  qpack_int(&mut batch, 4096, 5, 0x20);
+  let mut single = Vec::new();
+  qpack_int(&mut single, 1, 6, 0xc0);
+  qpack_value(&mut single, &[b'v'; 64]);
+  while batch.len() <= 2 * 1024 * 1024 + 4096 {
+    batch.extend_from_slice(&single);
+  }
+  assert!(batch.len() > 2 * 1024 * 1024);
+  dec_ok
+    .feed_encoder(&batch)
+    .expect("batched complete instructions above ENCODER_INBUF_MAX must succeed");
+}

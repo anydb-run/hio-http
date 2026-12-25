@@ -107,26 +107,57 @@ impl Decoder {
   /// above the advertised limit and a buffered instruction above the string
   /// ceiling. A genuinely incomplete instruction stays buffered.
   pub fn feed_encoder(&mut self, data: &[u8]) -> Result<()> {
-    self.inbuf.extend_from_slice(data);
-    let mut consumed = 0_usize;
-    loop {
-      let mut reader = Reader::new(&self.inbuf[consumed..]);
-      if reader.is_empty() {
-        break;
+    let mut offset = 0_usize;
+    if !self.inbuf.is_empty() {
+      while offset < data.len() && !self.inbuf.is_empty() {
+        let space = ENCODER_INBUF_MAX.saturating_sub(self.inbuf.len());
+        let take = space.min(data.len() - offset);
+        self.inbuf.extend_from_slice(&data[offset..offset + take]);
+        offset += take;
+        let mut consumed = 0_usize;
+        loop {
+          let mut reader = Reader::new(&self.inbuf[consumed..]);
+          if reader.is_empty() {
+            break;
+          }
+          let instr = match parse_encoder(&mut reader) {
+            Ok(instr) => instr,
+            Err(Error::Quic(QuicError::Short)) => break,
+            Err(err) => return Err(err),
+          };
+          consumed += reader.pos();
+          self.apply(instr)?;
+        }
+        if consumed > 0 {
+          self.inbuf.drain(..consumed);
+        } else if offset < data.len() {
+          return Err(Error::Qpack("encoder instruction too large"));
+        }
       }
-      let instr = match parse_encoder(&mut reader) {
-        Ok(instr) => instr,
-        Err(Error::Quic(QuicError::Short)) => break,
-        Err(err) => return Err(err),
-      };
-      consumed += reader.pos();
-      self.apply(instr)?;
     }
-    if consumed > 0 {
-      self.inbuf.drain(..consumed);
-    }
-    if self.inbuf.len() > ENCODER_INBUF_MAX {
-      return Err(Error::Qpack("encoder instruction too large"));
+    if offset < data.len() {
+      let rest = &data[offset..];
+      let mut consumed = 0_usize;
+      loop {
+        let mut reader = Reader::new(&rest[consumed..]);
+        if reader.is_empty() {
+          break;
+        }
+        let instr = match parse_encoder(&mut reader) {
+          Ok(instr) => instr,
+          Err(Error::Quic(QuicError::Short)) => break,
+          Err(err) => return Err(err),
+        };
+        consumed += reader.pos();
+        self.apply(instr)?;
+      }
+      let tail = &rest[consumed..];
+      if tail.len() > ENCODER_INBUF_MAX {
+        return Err(Error::Qpack("encoder instruction too large"));
+      }
+      if !tail.is_empty() {
+        self.inbuf.extend_from_slice(tail);
+      }
     }
     // Report every insert as soon as it is applied, so the peer's Known
     // Received Count does not have to wait for a field section to reference it.

@@ -61,6 +61,8 @@ pub const TXT_SETTING_LEN: &str = "SETTINGS payload length is not a multiple of 
 pub const TXT_PEER_SETTING: &str = "peer sent an illegal setting";
 /// Peer kept the writer blocked behind a pile of control replies.
 pub const TXT_CTRL_FLOOD: &str = "peer control-frame flood";
+/// Peer opened and reset streams faster than the reset budget permits.
+pub const TXT_RESET_FLOOD: &str = "peer stream reset flood";
 
 /// Copyable failure of one stream or of the whole connection.
 #[derive(Debug, Clone, Copy)]
@@ -177,10 +179,25 @@ pub trait Role<E, X> {
   fn on_head(&mut self, conn: &mut Conn<E, X>, id: u32, block: LocalBuf, end: bool) -> bool;
 
   /// Fails one stream after a protocol violation and queues `RST_STREAM`.
-  fn reset(&mut self, conn: &mut Conn<E, X>, slot: &Rc<Slot<E>>, code: u32, detail: &'static str);
+  ///
+  /// Returns `false` if the reset escalated into a connection failure.
+  fn reset(
+    &mut self,
+    conn: &mut Conn<E, X>,
+    slot: &Rc<Slot<E>>,
+    code: u32,
+    detail: &'static str,
+  ) -> bool;
 
-  /// Aborts one stream the peer reset.
-  fn abort(&mut self, conn: &mut Conn<E, X>, slot: &Rc<Slot<E>>, code: u32);
+  /// Aborts one stream the peer reset; returns `false` if the connection failed.
+  fn abort(&mut self, conn: &mut Conn<E, X>, slot: &Rc<Slot<E>>, code: u32) -> bool;
+
+  /// Observes a peer `RST_STREAM` naming an already-closed stream; returns
+  /// `false` if the connection failed.
+  fn on_closed_rst(&mut self, conn: &mut Conn<E, X>, id: u32, code: u32) -> bool {
+    let _ = (conn, id, code);
+    true
+  }
 
   /// Marks every stream of a broken connection.
   fn fail_all(&mut self, conn: &mut Conn<E, X>, fail: Fail);
@@ -448,7 +465,7 @@ impl<E, X> Conn<E, X> {
     if frame.payload.len() != 5
       && let Some(slot) = self.stream_map.get(&frame.id).cloned()
     {
-      role.reset(self, &slot, CODE_FRAME_SIZE, TXT_FRAME_SIZE);
+      return role.reset(self, &slot, CODE_FRAME_SIZE, TXT_FRAME_SIZE);
     }
     true
   }
@@ -464,11 +481,11 @@ impl<E, X> Conn<E, X> {
     if self.ids.is_idle(frame.id) {
       return self.fail_conn(role, CODE_PROTOCOL, TXT_IDLE_STREAM);
     }
+    let code = read_u32(frame.payload.as_slice());
     if let Some(slot) = self.stream_map.get(&frame.id).cloned() {
-      let code = read_u32(frame.payload.as_slice());
-      role.abort(self, &slot, code);
+      return role.abort(self, &slot, code);
     }
-    true
+    role.on_closed_rst(self, frame.id, code)
   }
 
   /// Handles one `SETTINGS` frame and acknowledges a non-ACK one.
@@ -602,7 +619,7 @@ impl<E, X> Conn<E, X> {
         return self.fail_conn(role, CODE_PROTOCOL, TXT_WINDOW_ZERO);
       }
       if let Some(slot) = self.stream_map.get(&frame.id).cloned() {
-        role.reset(self, &slot, CODE_PROTOCOL, TXT_WINDOW_ZERO);
+        return role.reset(self, &slot, CODE_PROTOCOL, TXT_WINDOW_ZERO);
       }
       return true;
     }
@@ -614,8 +631,7 @@ impl<E, X> Conn<E, X> {
       && !slot.flow.grant(inc)
     {
       let slot = Rc::clone(slot);
-      role.reset(self, &slot, CODE_FLOW, TXT_WINDOW_OVER);
-      return true;
+      return role.reset(self, &slot, CODE_FLOW, TXT_WINDOW_OVER);
     }
     role.wake_send();
     true

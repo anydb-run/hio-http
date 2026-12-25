@@ -177,10 +177,13 @@ impl Role<(), ()> for TestRole {
     _slot: &Rc<Slot<()>>,
     _code: u32,
     _detail: &'static str,
-  ) {
+  ) -> bool {
+    true
   }
 
-  fn abort(&mut self, _conn: &mut Conn<(), ()>, _slot: &Rc<Slot<()>>, _code: u32) {}
+  fn abort(&mut self, _conn: &mut Conn<(), ()>, _slot: &Rc<Slot<()>>, _code: u32) -> bool {
+    true
+  }
 
   fn fail_all(&mut self, _conn: &mut Conn<(), ()>, _fail: Fail) {}
 
@@ -257,8 +260,12 @@ fn goaway_forwards_last_stream_and_error_code() {
     fn on_head(&mut self, _: &mut Conn<(), ()>, _: u32, _: LocalBuf, _: bool) -> bool {
       true
     }
-    fn reset(&mut self, _: &mut Conn<(), ()>, _: &Rc<Slot<()>>, _: u32, _: &'static str) {}
-    fn abort(&mut self, _: &mut Conn<(), ()>, _: &Rc<Slot<()>>, _: u32) {}
+    fn reset(&mut self, _: &mut Conn<(), ()>, _: &Rc<Slot<()>>, _: u32, _: &'static str) -> bool {
+      true
+    }
+    fn abort(&mut self, _: &mut Conn<(), ()>, _: &Rc<Slot<()>>, _: u32) -> bool {
+      true
+    }
     fn fail_all(&mut self, _: &mut Conn<(), ()>, _: Fail) {}
     fn peer_goaway(&mut self, _: &mut Conn<(), ()>, last: u32, code: u32) -> bool {
       self.0 = Some((last, code));

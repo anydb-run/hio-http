@@ -18,7 +18,7 @@ use hio_h2::{
 use hio_sync::Gate as RequestGate;
 
 use super::{
-  lifecycle::{finish_request, process_head, reset_stream},
+  lifecycle::{finish_request, note_reset_or_fail, process_head, reset_stream},
   state::{ServerExtra, ServerSide, State, StreamSlot, end_recv, new_state},
 };
 use crate::{h2::H2Cfg, layer::Service, server::App};
@@ -175,13 +175,11 @@ impl<S: 'static, C: Service<S> + 'static> Role<ServerSide, ServerExtra> for Serv
     // window overrun a stream error, not a connection error.
     if !slot.flow.spend(full) {
       conn.maybe_flush_credit(self);
-      reset_stream(self, conn, &slot, CODE_FLOW);
-      return true;
+      return reset_stream(self, conn, &slot, CODE_FLOW);
     }
     if slot.extra.remote_end.get() {
       conn.maybe_flush_credit(self);
-      reset_stream(self, conn, &slot, CODE_STREAM_CLOSED);
-      return true;
+      return reset_stream(self, conn, &slot, CODE_STREAM_CLOSED);
     }
     let data_len = range.len();
     let have = slot.extra.body.borrow().len();
@@ -189,8 +187,7 @@ impl<S: 'static, C: Service<S> + 'static> Role<ServerSide, ServerExtra> for Serv
     // wrap the comparison into accepting an oversized frame.
     if data_len > self.env.cfg.max_body_len.saturating_sub(have) {
       conn.maybe_flush_credit(self);
-      reset_stream(self, conn, &slot, CODE_CANCEL);
-      return true;
+      return reset_stream(self, conn, &slot, CODE_CANCEL);
     }
     // A declared `content-length` is a hard boundary: once the received bytes
     // pass it the stream is reset at once instead of buffering up to the body
@@ -199,8 +196,7 @@ impl<S: 'static, C: Service<S> + 'static> Role<ServerSide, ServerExtra> for Serv
       && (have as u64).saturating_add(data_len as u64) > want
     {
       conn.maybe_flush_credit(self);
-      reset_stream(self, conn, &slot, CODE_PROTOCOL);
-      return true;
+      return reset_stream(self, conn, &slot, CODE_PROTOCOL);
     }
     // An unpadded payload is the whole frame buffer, so it moves into the body
     // without another view.
@@ -225,12 +221,23 @@ impl<S: 'static, C: Service<S> + 'static> Role<ServerSide, ServerExtra> for Serv
     process_head(self, conn, id, block, end)
   }
 
-  fn reset(&mut self, conn: &mut State, slot: &Rc<StreamSlot>, code: u32, _detail: &'static str) {
-    reset_stream(self, conn, slot, code);
+  fn reset(
+    &mut self,
+    conn: &mut State,
+    slot: &Rc<StreamSlot>,
+    code: u32,
+    _detail: &'static str,
+  ) -> bool {
+    reset_stream(self, conn, slot, code)
   }
 
-  fn abort(&mut self, conn: &mut State, slot: &Rc<StreamSlot>, _code: u32) {
+  fn abort(&mut self, conn: &mut State, slot: &Rc<StreamSlot>, _code: u32) -> bool {
     super::lifecycle::abort_slot(self, conn, slot);
+    note_reset_or_fail(self, conn)
+  }
+
+  fn on_closed_rst(&mut self, conn: &mut State, _id: u32, _code: u32) -> bool {
+    note_reset_or_fail(self, conn)
   }
 
   fn fail_all(&mut self, conn: &mut State, _fail: Fail) {

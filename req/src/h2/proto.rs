@@ -121,7 +121,13 @@ impl Role<super::state::RecvSide, ()> for ClientRole<'_> {
     self.apply_head(conn, slot.as_ref(), block, end)
   }
 
-  fn reset(&mut self, conn: &mut State, slot: &Rc<StreamSlot>, code: u32, detail: &'static str) {
+  fn reset(
+    &mut self,
+    conn: &mut State,
+    slot: &Rc<StreamSlot>,
+    code: u32,
+    detail: &'static str,
+  ) -> bool {
     self.fail_slot(
       conn,
       slot,
@@ -132,9 +138,10 @@ impl Role<super::state::RecvSide, ()> for ClientRole<'_> {
       },
     );
     conn.push_frame(self, FRAME_RST_STREAM, 0, slot.id, &code.to_be_bytes());
+    true
   }
 
-  fn abort(&mut self, conn: &mut State, slot: &Rc<StreamSlot>, code: u32) {
+  fn abort(&mut self, conn: &mut State, slot: &Rc<StreamSlot>, code: u32) -> bool {
     self.fail_slot(
       conn,
       slot,
@@ -144,6 +151,7 @@ impl Role<super::state::RecvSide, ()> for ClientRole<'_> {
         link_eof: false,
       },
     );
+    true
   }
 
   fn fail_all(&mut self, conn: &mut State, fail: Fail) {

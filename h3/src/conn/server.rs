@@ -230,6 +230,7 @@ enum Take {
 
 /// Accepts request streams and hands each head to its own parsing task.
 async fn req_acceptor(conn: QuicConn, shared: Rc<H3Shared>, cfg: H3ConnCfg) {
+  let max_head_active = (cfg.qpack_blocked_stream.saturating_mul(4)).clamp(64, 512) as usize;
   loop {
     // The stop broadcast is not sticky: a task that was about to park must see
     // the flag before it registers a waiter.
@@ -250,7 +251,9 @@ async fn req_acceptor(conn: QuicConn, shared: Rc<H3Shared>, cfg: H3ConnCfg) {
       let mut state = shared.state.borrow_mut();
       if state.stopping {
         Take::Stop
-      } else if state.goaway_limit.is_some_and(|limit| id >= limit) {
+      } else if state.goaway_limit.is_some_and(|limit| id >= limit)
+        || state.head_active >= max_head_active
+      {
         Take::Reject
       } else {
         state.head_active += 1;

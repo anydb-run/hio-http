@@ -10,7 +10,9 @@ use hio_h2::{
     CODE_CALM, CODE_COMPRESSION, CODE_PROTOCOL, CODE_REFUSED, CODE_STREAM_CLOSED, FRAME_RST_STREAM,
   },
   hpack::trailer_ok,
+  mux::conn::TXT_RESET_FLOOD,
 };
+use hio_trait::NS_PER_SEC;
 
 use super::{
   RESET_WIN_CAP,
@@ -52,18 +54,15 @@ pub(super) fn process_head<S: 'static, C: Service<S> + 'static>(
   let field_li = decoded.field_li;
   if let Some(slot) = conn.stream_map.get(&id).cloned() {
     if slot.extra.remote_end.get() {
-      reset_stream(role, conn, &slot, CODE_STREAM_CLOSED);
-      return true;
+      return reset_stream(role, conn, &slot, CODE_STREAM_CLOSED);
     }
     if decoded.oversize {
-      reset_stream(role, conn, &slot, CODE_CALM);
-      return true;
+      return reset_stream(role, conn, &slot, CODE_CALM);
     }
     // A second header block on an open stream is a trailer section, which
     // must end the stream and carries no pseudo-header.
     if !end_stream || !trailer_ok(&field_li) {
-      reset_stream(role, conn, &slot, CODE_PROTOCOL);
-      return true;
+      return reset_stream(role, conn, &slot, CODE_PROTOCOL);
     }
     end_recv(conn, &slot);
     finish_request(role, conn, &slot);
@@ -82,7 +81,7 @@ pub(super) fn process_head<S: 'static, C: Service<S> + 'static>(
       id,
       &CODE_STREAM_CLOSED.to_be_bytes(),
     );
-    return true;
+    return note_reset_or_fail(role, conn);
   }
   conn.ids.accept(id);
   if conn.goaway {
@@ -91,12 +90,12 @@ pub(super) fn process_head<S: 'static, C: Service<S> + 'static>(
   }
   if decoded.oversize {
     conn.push_frame(role, FRAME_RST_STREAM, 0, id, &CODE_CALM.to_be_bytes());
-    return true;
+    return note_reset_or_fail(role, conn);
   }
   // Validate the head first: an illegal request must not allocate a slot.
   let Some((head, content_len)) = build_request(&field_li) else {
     conn.push_frame(role, FRAME_RST_STREAM, 0, id, &CODE_PROTOCOL.to_be_bytes());
-    return true;
+    return note_reset_or_fail(role, conn);
   };
   let Some(permit) = role
     .env
@@ -214,14 +213,17 @@ pub(super) fn abort_slot<S: 'static, C: Service<S> + 'static>(
 }
 
 /// Fails one stream, queuing `RST_STREAM` with `code`.
+///
+/// Returns `false` if the reset budget for the current one-second window was
+/// exceeded and the connection closed with `GOAWAY(ENHANCE_YOUR_CALM)`.
 pub(super) fn reset_stream<S: 'static, C: Service<S> + 'static>(
   role: &mut ServerRole<'_, S, C>,
   conn: &mut State,
   slot: &Rc<StreamSlot>,
   code: u32,
-) {
+) -> bool {
   if slot.removed.get() {
-    return;
+    return true;
   }
   let in_flight = slot.flow.recv.get();
   abort_slot(role, conn, slot);
@@ -231,4 +233,25 @@ pub(super) fn reset_stream<S: 'static, C: Service<S> + 'static>(
     conn.extra.reset_win.insert(slot.id, in_flight);
   }
   conn.push_frame(role, FRAME_RST_STREAM, 0, slot.id, &code.to_be_bytes());
+  note_reset_or_fail(role, conn)
+}
+
+/// Records one stream reset in the active one-second window and closes the
+/// connection with `GOAWAY(ENHANCE_YOUR_CALM)` when the rate exceeds the bound.
+pub(super) fn note_reset_or_fail<S: 'static, C: Service<S> + 'static>(
+  role: &mut ServerRole<'_, S, C>,
+  conn: &mut State,
+) -> bool {
+  let limit = role.env.cfg.max_stream.max(100);
+  let now = now_ns();
+  if conn.extra.reset_cnt == 0 || now.saturating_sub(conn.extra.reset_win_ns) >= NS_PER_SEC {
+    conn.extra.reset_win_ns = now;
+    conn.extra.reset_cnt = 1;
+    return true;
+  }
+  conn.extra.reset_cnt = conn.extra.reset_cnt.saturating_add(1);
+  if conn.extra.reset_cnt > limit {
+    return conn.fail_conn(role, CODE_CALM, TXT_RESET_FLOOD);
+  }
+  true
 }

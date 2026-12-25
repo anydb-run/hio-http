@@ -79,6 +79,10 @@ pub(crate) struct ServerExtra {
   pub(crate) deadline: BTreeMap<u32, u64>,
   /// Bytes still in flight on streams this server already reset.
   pub(crate) reset_win: HashMap<u32, i64>,
+  /// Nanosecond timestamp starting the active one-second stream-reset window.
+  pub(crate) reset_win_ns: u64,
+  /// Peer-aborted and local-error stream resets counted in the current window.
+  pub(crate) reset_cnt: u32,
 }
 
 impl ServerExtra {
@@ -89,6 +93,8 @@ impl ServerExtra {
       goaway_last: None,
       deadline: BTreeMap::new(),
       reset_win: HashMap::new(),
+      reset_win_ns: 0,
+      reset_cnt: 0,
     }
   }
 }

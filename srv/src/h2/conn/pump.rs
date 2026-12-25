@@ -117,7 +117,9 @@ where
         return Ok(None);
       }
       let slot = Rc::clone(&st.stream_map[&id]);
-      reset_stream(&mut ServerRole { shared, env }, &mut st, &slot, CODE_CANCEL);
+      if !reset_stream(&mut ServerRole { shared, env }, &mut st, &slot, CODE_CANCEL) {
+        return Ok(None);
+      }
       continue;
     }
     let Some((at, dur)) = idle else {

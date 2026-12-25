@@ -171,6 +171,10 @@ struct Shared {
   req_li: VecDeque<H3Request>,
   /// Head tasks still parsing a request stream.
   head_active: usize,
+  /// Unidirectional type-read tasks currently active.
+  uni_active: usize,
+  /// Unknown unidirectional streams currently draining.
+  drain_active: usize,
   /// Whether the acceptor must stop taking new streams.
   stopping: bool,
   /// Whether the QUIC transport is gone, so the stream writers must exit.
@@ -204,6 +208,8 @@ impl H3Shared {
         accepted_max: None,
         req_li: VecDeque::new(),
         head_active: 0,
+        uni_active: 0,
+        drain_active: 0,
         stopping: false,
         transport_closed: false,
       }),
