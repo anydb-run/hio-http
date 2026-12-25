@@ -24,6 +24,8 @@ use hio_http_base::vocab::StatusCode;
 use hio_mock::MockDriver;
 use hio_net::NetCore;
 use hio_signal::ShutdownFlag;
+#[cfg(feature = "compress")]
+use hio_srv::{CompressCfg, CompressLayer};
 use hio_srv::{Ctx, Response, Router, Server, SrvCfg, SrvError, StreamBody, StreamOutcome};
 use hio_sync::Notify;
 use hio_tcp::{TcpListener, TcpStream};
@@ -441,10 +443,11 @@ fn h2_streaming_body_timeout_delivers_srv_error_timeout() {
       } else if frame.kind == FRAME_DATA && frame.id == 1 && frame.flag & FLAG_END_STREAM != 0 {
         end_408 = true;
       } else if frame.kind == FRAME_RST_STREAM && frame.id == 1 && frame.payload.len() >= 4 {
+        assert!(
+          end_408,
+          "RST_STREAM(NO_ERROR) must arrive after the 408 response END_STREAM"
+        );
         rst_code = Some(read_u32(frame.payload.as_slice()));
-        break;
-      }
-      if end_408 && rst_code.is_some() {
         break;
       }
     }
@@ -548,6 +551,131 @@ fn h2_streaming_body_timeout_late_data_resets_with_cancel() {
     );
 
     allow_408.notify_one();
+    drop(tx);
+    driver.inject_signal(SignalKind::Interrupt);
+    for _ in 0..64 {
+      if flag.hit() {
+        break;
+      }
+      yield_now().await;
+    }
+    let _ = srv_task.await;
+  });
+}
+
+#[cfg(feature = "compress")]
+#[test]
+fn h2_compressed_streaming_abort_resets_with_internal_not_no_error() {
+  let (driver, exec, core) = setup();
+  exec.block_on(async {
+    let listener = TcpListener::bind(core.clone(), any_addr()).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let flag = ShutdownFlag::new();
+    let srv_flag = flag.clone();
+    let outcome = Rc::new(Cell::new(None::<StreamOutcome>));
+    let outcome_cb = Rc::clone(&outcome);
+    let abort_gate = Rc::new(Notify::new());
+    let srv_gate = Rc::clone(&abort_gate);
+    let router = Router::new()
+      .post("/compress-abort", move || {
+        let cb = Rc::clone(&outcome_cb);
+        let gate = Rc::clone(&srv_gate);
+        async move {
+          let (tx, body) = StreamBody::channel(2);
+          spawn_local(async move {
+            let _ = tx.send("compressible h2 stream payload chunk one\n").await;
+            gate.notified().await;
+            tx.abort();
+          })
+          .detach();
+          Response::stream(body.on_done(move |done| {
+            cb.set(Some(done.outcome));
+          }))
+        }
+      })
+      .layer(CompressLayer::new());
+
+    let srv_task = spawn_local(async move {
+      let _ = Server::with_listener(listener)
+        .cfg(
+          SrvCfg::new()
+            .with_stream_body(true)
+            .with_compress(CompressCfg::default().with_min_len(0)),
+        )
+        .with_shutdown_flag(srv_flag)
+        .serve(router)
+        .await;
+    });
+
+    let tcp = TcpStream::connect(core, addr).await.expect("connect");
+    let (mut rx, mut tx) = tcp.into_split();
+    let mut enc = HpackEncoder::new();
+    let mut head_mut = LocalBufMut::new();
+    enc.encode_header(&mut head_mut, ":method", "POST");
+    enc.encode_header(&mut head_mut, ":scheme", "http");
+    enc.encode_header(&mut head_mut, ":path", "/compress-abort");
+    enc.encode_header(&mut head_mut, ":authority", "localhost");
+    enc.encode_header(&mut head_mut, "accept-encoding", "gzip");
+    let head = head_mut.freeze();
+
+    // Intentionally leave the request stream open (no FLAG_END_STREAM) so any
+    // fallthrough into `finish_stream` without `aborted` would emit `CODE_NO_ERROR`.
+    let mut wire = LocalBufMut::new();
+    wire.put_slice(PREFACE);
+    wire.put_slice(frame_buf(FRAME_SETTING, 0, 0, &[]).as_slice());
+    wire.put_slice(frame_buf(FRAME_SETTING, FLAG_ACK, 0, &[]).as_slice());
+    wire.put_slice(frame_buf(FRAME_HEADER, FLAG_END_HEADER, 1, head.as_slice()).as_slice());
+    let (res, _) = tx.write_all(wire.freeze()).await;
+    res.expect("write compressed stream request");
+
+    let mut fr = FrameReader::new();
+    let mut dec = HpackDecoder::new();
+    let mut saw_gzip = false;
+    let mut saw_data = false;
+    let mut saw_end = false;
+    let mut rst_code = None;
+    while let Ok(Some(frame)) =
+      read_frame_bounded(&mut rx, &mut fr, Some(Duration::from_secs(5))).await
+    {
+      match frame.kind {
+        FRAME_HEADER if frame.id == 1 => {
+          let decoded = dec
+            .decode_buf(&frame.payload, 16 * 1024, 64)
+            .expect("decode response headers");
+          saw_gzip = decoded
+            .field_li
+            .iter()
+            .any(|f| f.name.as_slice() == b"content-encoding" && f.val.as_slice() == b"gzip");
+          if frame.flag & FLAG_END_STREAM != 0 {
+            saw_end = true;
+          }
+        }
+        FRAME_DATA if frame.id == 1 => {
+          if frame.flag & FLAG_END_STREAM != 0 {
+            saw_end = true;
+          }
+          if !frame.payload.is_empty() && !saw_data {
+            saw_data = true;
+            abort_gate.notify_one();
+          }
+        }
+        FRAME_RST_STREAM if frame.id == 1 && frame.payload.len() >= 4 => {
+          rst_code = Some(read_u32(frame.payload.as_slice()));
+          break;
+        }
+        _ => {}
+      }
+    }
+
+    assert!(saw_gzip, "expected content-encoding: gzip on response head");
+    assert!(saw_data, "expected compressed DATA before abort");
+    assert!(
+      !saw_end,
+      "aborted compressed stream must never send END_STREAM"
+    );
+    assert_eq!(rst_code, Some(CODE_INTERNAL));
+    assert_eq!(outcome.get(), Some(StreamOutcome::Aborted));
+
     drop(tx);
     driver.inject_signal(SignalKind::Interrupt);
     for _ in 0..64 {

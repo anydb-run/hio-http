@@ -240,7 +240,7 @@ async fn streaming(
     {
       done_guard.finish(StreamOutcome::Completed);
     } else {
-      if deferred.is_tx_aborted() {
+      if !slot.extra.aborted.get() {
         reset_aborted_stream(shared, slot);
       }
       done_guard.finish(StreamOutcome::Aborted);
