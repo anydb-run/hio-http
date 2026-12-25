@@ -474,6 +474,9 @@ async fn qpack_stream_reader(
     }
     if is_enc {
       shared.flush_dec();
+      if shared.closed().is_some() {
+        return;
+      }
       shared.table_notify.notify_waiter_li();
     }
   }

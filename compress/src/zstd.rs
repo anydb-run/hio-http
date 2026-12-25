@@ -229,6 +229,7 @@ pub struct ZstdDecoder {
   session: DecoderSessionOwned,
   buf: Vec<u8>,
   done: bool,
+  reset_err: Option<CompressError>,
 }
 
 impl ZstdDecoder {
@@ -244,12 +245,16 @@ impl ZstdDecoder {
       session: Decompressor::new(cfg).into_session(),
       buf: vec![0; BUF_BYTE],
       done: false,
+      reset_err: None,
     })
   }
 }
 
 impl StreamDecoder for ZstdDecoder {
   fn push(&mut self, src: &[u8], dst: &mut Vec<u8>) -> Result<DecodeStep, CompressError> {
+    if let Some(err) = self.reset_err {
+      return Err(err);
+    }
     let mut rest = src;
     loop {
       let progress = self
@@ -277,6 +282,9 @@ impl StreamDecoder for ZstdDecoder {
   }
 
   fn finish(&mut self, dst: &mut Vec<u8>) -> Result<(), CompressError> {
+    if let Some(err) = self.reset_err {
+      return Err(err);
+    }
     if self.done {
       return Ok(());
     }
@@ -298,10 +306,20 @@ impl StreamDecoder for ZstdDecoder {
   }
 
   fn reset(&mut self, limit: DecodeLimit) {
-    let Ok(limits) = zstd_limits(limit) else {
-      return;
-    };
-    self.session = Decompressor::new(DecoderConfig::default().with_limits(limits)).into_session();
+    match zstd_limits(limit) {
+      Ok(limits) => {
+        self.session =
+          Decompressor::new(DecoderConfig::default().with_limits(limits)).into_session();
+        self.reset_err = None;
+      }
+      Err(err) => {
+        // Discard the previous decoder session and retain no stale limit; any
+        // subsequent operation surfaces `err` explicitly.
+        let safe = DecodeLimits::default().with_max_output_bytes(Some(0));
+        self.session = Decompressor::new(DecoderConfig::default().with_limits(safe)).into_session();
+        self.reset_err = Some(err);
+      }
+    }
     self.buf.fill(0);
     self.done = false;
   }

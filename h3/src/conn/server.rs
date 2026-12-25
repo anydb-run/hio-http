@@ -252,7 +252,7 @@ async fn req_acceptor(conn: QuicConn, shared: Rc<H3Shared>, cfg: H3ConnCfg) {
       if state.stopping {
         Take::Stop
       } else if state.goaway_limit.is_some_and(|limit| id >= limit)
-        || state.head_active >= max_head_active
+        || state.head_active.saturating_add(state.req_li.len()) >= max_head_active
       {
         Take::Reject
       } else {
@@ -264,9 +264,9 @@ async fn req_acceptor(conn: QuicConn, shared: Rc<H3Shared>, cfg: H3ConnCfg) {
       Take::Spawn => {
         spawn_local(head_task(conn.clone(), shared.clone(), cfg, stream)).detach();
       }
-      Take::Reject => reject(&shared, &stream, code::H3_REQUEST_REJECTED),
+      Take::Reject => reject_undecoded(&stream, code::H3_REQUEST_REJECTED),
       Take::Stop => {
-        reject(&shared, &stream, code::H3_REQUEST_REJECTED);
+        reject_undecoded(&stream, code::H3_REQUEST_REJECTED);
         break;
       }
     }
@@ -284,7 +284,7 @@ async fn req_acceptor(conn: QuicConn, shared: Rc<H3Shared>, cfg: H3ConnCfg) {
 async fn head_task(conn: QuicConn, shared: Rc<H3Shared>, cfg: H3ConnCfg, stream: QuicStream) {
   let id = stream.id();
   if shared.state.borrow().stopping {
-    reject(&shared, &stream, code::H3_REQUEST_REJECTED);
+    reject_undecoded(&stream, code::H3_REQUEST_REJECTED);
     end_head(&shared);
     return;
   }
@@ -295,11 +295,14 @@ async fn head_task(conn: QuicConn, shared: Rc<H3Shared>, cfg: H3ConnCfg, stream:
   .await;
   match parsed {
     Either::Left(Ok((head, reader))) => {
-      // A head that finished after the shutdown latch flipped, or below the
-      // GOAWAY limit this endpoint already announced, must not be queued.
+      // A head that finished after the shutdown latch flipped, after the
+      // connection failed, or above the GOAWAY limit must not be queued.
       let accept = {
         let state = shared.state.borrow();
-        !state.stopping && !state.goaway_limit.is_some_and(|limit| id >= limit)
+        !state.stopping
+          && state.closed.is_none()
+          && !state.transport_closed
+          && !state.goaway_limit.is_some_and(|limit| id >= limit)
       };
       if !accept {
         reject(&shared, &stream, code::H3_REQUEST_REJECTED);
@@ -402,9 +405,15 @@ async fn read_request(
   }
 }
 
-/// Refuses one request stream so the client can retry it.
-fn reject(shared: &H3Shared, stream: &QuicStream, code: u64) {
-  shared.cancel_stream(stream.id());
+/// Refuses a stream that never entered the QPACK decoder.
+fn reject_undecoded(stream: &QuicStream, code: u64) {
   let _ = stream.stop_sending(code);
   let _ = stream.reset(code);
+}
+
+/// Refuses one request stream that may hold QPACK decoder state so the client
+/// can retry it.
+fn reject(shared: &H3Shared, stream: &QuicStream, code: u64) {
+  shared.cancel_stream(stream.id());
+  reject_undecoded(stream, code);
 }

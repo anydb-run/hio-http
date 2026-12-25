@@ -45,6 +45,10 @@ const MAX_INFO_CNT: usize = 8;
 /// Bytes read from a QPACK stream per wake-up.
 const QPACK_READ_CHUNK: usize = 4096;
 
+/// Hard byte ceiling on queued QPACK instructions waiting for a blocked
+/// unidirectional stream writer.
+const QPACK_OUT_BUF_MAX: usize = 64 * 1024;
+
 /// Reason of the connection error raised by an unauthorized `PUSH_PROMISE`.
 const PUSH_ID_REASON: &str = "PUSH_PROMISE without an advertised push id";
 
@@ -119,6 +123,8 @@ impl Default for H3Setting {
 
 /// QPACK, settings and lifecycle state shared by every task of one connection.
 pub(super) struct H3Shared {
+  /// QUIC connection handle used when an asynchronous helper must close it.
+  conn: QuicConn,
   /// Whether this endpoint is the server half of the connection.
   is_server: bool,
   /// Fields behind a short borrow.
@@ -183,8 +189,9 @@ struct Shared {
 
 impl H3Shared {
   /// Builds the shared state with the local advertised QPACK limits.
-  fn new(cfg: &H3ConnCfg, is_server: bool) -> Self {
+  fn new(conn: QuicConn, cfg: &H3ConnCfg, is_server: bool) -> Self {
     Self {
+      conn,
       is_server,
       state: RefCell::new(Shared {
         dec: QpackDecoder::new(
@@ -236,6 +243,7 @@ impl H3Shared {
         return;
       }
       state.closed = Some(code);
+      state.stopping = true;
     }
     let _ = conn.close(code, b"h3");
     self.table_notify.notify_waiter_li();
@@ -318,23 +326,51 @@ impl H3Shared {
 
   /// Moves `pending` of one QPACK direction into its writer buffer and wakes
   /// the writer task when bytes were queued.
+  ///
+  /// Exceeding [`QPACK_OUT_BUF_MAX`] fails the connection with
+  /// [`code::H3_EXCESSIVE_LOAD`] instead of letting a flow-control-stalled
+  /// peer grow the outbound buffer without bound.
   fn flush_qpack(&self, is_enc: bool) {
-    let queued = {
+    enum FlushOutcome {
+      Idle,
+      Queued,
+      Overflow,
+    }
+    let outcome = {
       let mut state = self.state.borrow_mut();
       if is_enc {
         let pending = state.enc.take_pending();
-        let queued = !pending.is_empty();
-        state.enc_out.extend_from_slice(&pending);
-        queued
+        if pending.is_empty() || state.closed.is_some() || state.transport_closed {
+          FlushOutcome::Idle
+        } else if state.enc_out.len().saturating_add(pending.len()) > QPACK_OUT_BUF_MAX {
+          state.enc_out.clear();
+          state.dec_out.clear();
+          FlushOutcome::Overflow
+        } else {
+          state.enc_out.extend_from_slice(&pending);
+          FlushOutcome::Queued
+        }
       } else {
         let pending = state.dec.take_pending();
-        let queued = !pending.is_empty();
-        state.dec_out.extend_from_slice(&pending);
-        queued
+        if pending.is_empty() || state.closed.is_some() || state.transport_closed {
+          FlushOutcome::Idle
+        } else if state.dec_out.len().saturating_add(pending.len()) > QPACK_OUT_BUF_MAX {
+          state.enc_out.clear();
+          state.dec_out.clear();
+          FlushOutcome::Overflow
+        } else {
+          state.dec_out.extend_from_slice(&pending);
+          FlushOutcome::Queued
+        }
       }
     };
-    if queued {
-      self.qpack_notify(is_enc).notify_one();
+    match outcome {
+      FlushOutcome::Idle => {}
+      FlushOutcome::Queued => self.qpack_notify(is_enc).notify_one(),
+      FlushOutcome::Overflow => self.fail(
+        &self.conn,
+        &Error::h3(code::H3_EXCESSIVE_LOAD, "qpack output buffer exceeded"),
+      ),
     }
   }
 
@@ -400,7 +436,7 @@ pub(super) async fn start_conn(
   cfg: H3ConnCfg,
   is_server: bool,
 ) -> Result<(Rc<H3Shared>, QuicSendStream)> {
-  let shared = Rc::new(H3Shared::new(&cfg, is_server));
+  let shared = Rc::new(H3Shared::new(conn.clone(), &cfg, is_server));
   let ctrl_send = open_uni(conn, STREAM_CONTROL).await?;
   let mut setting = Vec::new();
   if cfg.qpack_max_table_capacity > 0 {

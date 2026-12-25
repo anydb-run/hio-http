@@ -221,11 +221,8 @@ pub(crate) struct HeadBuild {
 pub(crate) const FIELD_LINE_OVERHEAD: usize = 4;
 
 #[inline]
-fn syn_span(start: usize, end: usize) -> Span {
-  let Ok(span) = Span::new(start, end) else {
-    panic!("synthetic head fits u32");
-  };
-  span
+fn syn_span(start: usize, end: usize) -> Option<Span> {
+  Span::new(start, end).ok()
 }
 
 /// Capacity of a synthetic head whose regular fields already contributed
@@ -253,58 +250,69 @@ pub(crate) fn head_byte_from_fields(
 #[cfg(any(feature = "h2", feature = "h3"))]
 impl HeadBuild {
   /// Starts the head with its request line in a buffer of `cap` bytes, the
-  /// value [`head_byte`] returns for the same fields.
-  pub(crate) fn new(method: &[u8], target: &[u8], cap: usize) -> Self {
+  /// value [`head_byte_from_fields`] returns for the same fields.
+  ///
+  /// Returns `None` if any offset exceeds `u32::MAX`.
+  pub(crate) fn new(method: &[u8], target: &[u8], cap: usize) -> Option<Self> {
+    if u32::try_from(cap).is_err() {
+      return None;
+    }
     let mut raw = LocalBufMut::with_shared_cap(cap);
     raw.put_slice(method);
-    let method = syn_span(0, raw.len());
+    let method = syn_span(0, raw.len())?;
     raw.put_u8(b' ');
     let target_start = raw.len();
     raw.put_slice(target);
-    let target = syn_span(target_start, raw.len());
+    let target = syn_span(target_start, raw.len())?;
     raw.put_slice(b" HTTP/2.0\r\n");
-    Self {
+    Some(Self {
       raw,
       method,
       target,
       field_li: SmallVec::new(),
       known: [None; KNOWN_FIELD_CNT],
-    }
+    })
   }
 
   /// Appends one regular field.
   ///
   /// The value span trims leading and trailing OWS, matching the HTTP/1.1
   /// scanner the builder replaces.
-  pub(crate) fn push_field(&mut self, name: &[u8], val: &[u8]) {
-    self.push_span(name, trim_ows(val));
+  pub(crate) fn push_field(&mut self, name: &[u8], val: &[u8]) -> Option<()> {
+    self.push_span(name, trim_ows(val))
   }
 
   /// Appends one regular field whose value is already OWS-free.
   ///
   /// The HTTP/2 and HTTP/3 grammars reject surrounding OWS before this point,
   /// so the write pass copies the bytes without trimming them again.
-  pub(crate) fn push_clean_field(&mut self, name: &[u8], val: &[u8]) {
-    self.push_span(name, val);
+  pub(crate) fn push_clean_field(&mut self, name: &[u8], val: &[u8]) -> Option<()> {
+    self.push_span(name, val)
   }
 
   /// Appends one already-trimmed regular field.
-  fn push_span(&mut self, name: &[u8], val: &[u8]) {
+  fn push_span(&mut self, name: &[u8], val: &[u8]) -> Option<()> {
     debug_assert!(
       from_utf8(name).is_ok() && from_utf8(val).is_ok(),
       "synthetic head fields must be valid UTF-8"
     );
     let start = self.raw.len();
+    let name_end = start.checked_add(name.len())?;
+    let val_start = name_end.checked_add(2)?;
+    let val_end = val_start.checked_add(val.len())?;
+    let line_end = val_end.checked_add(2)?;
+    if u32::try_from(line_end).is_err() {
+      return None;
+    }
+    let name_span = syn_span(start, name_end)?;
+    let val_span = syn_span(val_start, val_end)?;
     self.raw.put_slice(name);
-    let name_end = self.raw.len();
     self.raw.put_slice(b": ");
-    let val_start = self.raw.len();
     self.raw.put_slice(val);
-    let val_end = self.raw.len();
     self.raw.put_slice(b"\r\n");
     let span = HeaderSpan {
-      name: syn_span(start, name_end),
-      val: syn_span(val_start, val_end),
+      name: name_span,
+      val: val_span,
     };
     self.field_li.push(span);
     if let Some((idx, _)) = known_field(name)
@@ -313,6 +321,7 @@ impl HeadBuild {
       // `field_li` accepted the span just above, so its index fits `u32`.
       self.known[idx] = Some((self.field_li.len() - 1) as u32);
     }
+    Some(())
   }
 
   /// Completes the head with the blank line.
@@ -325,9 +334,9 @@ impl HeadBuild {
     host_present: bool,
     version: Version,
     content_len: Option<u64>,
-  ) -> RequestHead {
+  ) -> Option<RequestHead> {
     if !host_present && let Some(authority) = authority {
-      self.push_field(b"host", authority);
+      self.push_field(b"host", authority)?;
     }
     let Self {
       mut raw,
@@ -352,7 +361,7 @@ impl HeadBuild {
       body,
       field_li,
     };
-    RequestHead::new(raw.freeze(), meta)
+    Some(RequestHead::new(raw.freeze(), meta))
   }
 }
 
@@ -397,8 +406,8 @@ fn target_span_li(raw: &[u8], target: Span) -> (Span, Span) {
   let bytes = target.of(raw);
   let base = target.start() as usize;
   let parts = target_parts(bytes);
-  let path = syn_span(base + parts.path.start, base + parts.path.end);
-  let query = syn_span(base + parts.query.start, base + parts.query.end);
+  let path = syn_span(base + parts.path.start, base + parts.path.end).unwrap_or(Span::ZERO);
+  let query = syn_span(base + parts.query.start, base + parts.query.end).unwrap_or(Span::ZERO);
   (path, query)
 }
 

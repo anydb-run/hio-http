@@ -289,10 +289,9 @@ impl<D: ReqDriver, C: Clock + 'static> Client<D, C> {
     let mut site = self.core.h2_site.borrow_mut();
     site.retain_usable();
     while site.len() >= max {
-      assert!(
-        site.evict_front(),
-        "the LRU covers every live multiplexed site"
-      );
+      if !site.evict_front() {
+        return;
+      }
     }
     site.insert(auth, conn);
   }

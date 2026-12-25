@@ -195,16 +195,13 @@ pub fn frame_head(len: usize, kind: u8, flag: u8, id: u32) -> [u8; FRAME_HEAD_LE
 /// The payload length written into the header is `dst.len() - FRAME_HEAD_LEN`.
 /// Callers reserve `FRAME_HEAD_LEN` leading bytes, append the payload, call
 /// this helper and freeze the single buffer before queuing it on
-/// [`crate::mux::out::Out::push_framed`].
-///
-/// # Panics
-/// Panics when `dst.len() < FRAME_HEAD_LEN`.
+/// [`crate::mux::out::Out::push_framed`]. Does nothing if `dst` is shorter than
+/// [`FRAME_HEAD_LEN`].
 #[inline]
 pub fn stamp_frame_head(dst: &mut [u8], kind: u8, flag: u8, id: u32) {
-  assert!(
-    dst.len() >= FRAME_HEAD_LEN,
-    "pre-framed buffer shorter than 9-byte header"
-  );
+  if dst.len() < FRAME_HEAD_LEN {
+    return;
+  }
   let len = dst.len() - FRAME_HEAD_LEN;
   dst[..FRAME_HEAD_LEN].copy_from_slice(&frame_head(len, kind, flag, id));
 }

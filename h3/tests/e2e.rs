@@ -313,8 +313,7 @@ fn request_response_and_dynamic_compression() {
 }
 
 #[test]
-#[should_panic(expected = "positive chunk size")]
-fn zero_chunk_size_is_a_caller_bug() {
+fn zero_chunk_size_returns_none_without_panicking() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
     let rig = Rig::new();
@@ -335,7 +334,21 @@ fn zero_chunk_size_is_a_caller_bug() {
       .expect("open request");
     let (status, _) = reader.recv_head().await.expect("head");
     assert_eq!(status, 200);
-    let _ = reader.next_chunk(0).await;
+    assert!(
+      reader
+        .next_chunk(0)
+        .await
+        .expect("zero chunk size must not error")
+        .is_none()
+    );
+    assert_eq!(
+      reader
+        .next_chunk(1024)
+        .await
+        .expect("body after zero-size read")
+        .as_deref(),
+      Some(b"abc".as_slice())
+    );
     server_task.await.expect("server task");
   });
 }

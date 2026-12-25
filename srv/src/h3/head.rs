@@ -56,15 +56,20 @@ pub(crate) fn build_request(head: &H3Head) -> Result<RequestHead, &'static str> 
     &head.method,
     target,
     head_byte_from_fields(&head.method, target, head.authority.as_deref(), field_byte),
-  );
+  )
+  .ok_or("request head too large")?;
   // The fields already passed validation, so this pass only copies.
   for field in &head.field_li {
-    out.push_clean_field(field.name.as_slice(), field.value.as_slice());
+    out
+      .push_clean_field(field.name.as_slice(), field.value.as_slice())
+      .ok_or("request head too large")?;
   }
-  Ok(out.finish(
-    head.authority.as_deref(),
-    host.is_some(),
-    Version::Http3,
-    head.content_length,
-  ))
+  out
+    .finish(
+      head.authority.as_deref(),
+      host.is_some(),
+      Version::Http3,
+      head.content_length,
+    )
+    .ok_or("request head too large")
 }

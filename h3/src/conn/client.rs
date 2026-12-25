@@ -238,11 +238,7 @@ impl H3ResponseReader {
     }
   }
 
-  /// Next response body chunk, or `None` at the end of the stream.
-  ///
-  /// # Panics
-  ///
-  /// Panics when `max` is zero; a chunk request must ask for at least one byte.
+  /// Next response body chunk, or `None` at the end of the stream or when `max == 0`.
   ///
   /// # Errors
   ///
@@ -284,8 +280,7 @@ impl H3ResponseReader {
   ///
   /// Returns the stream state failure.
   pub fn cancel(&self, code: u64) -> Result<()> {
-    self.body.reader.recv().stop_sending(code)?;
-    Ok(())
+    self.body.stop_sending(code)
   }
 
   /// Trailer fields received so far.
@@ -302,7 +297,7 @@ impl H3ResponseReader {
     if err.is_connection() {
       self.shared.fail(&self.conn, &err);
     } else if let Some(code) = err.code() {
-      let _ = self.body.reader.recv().stop_sending(code);
+      let _ = self.body.stop_sending(code);
     }
     err
   }

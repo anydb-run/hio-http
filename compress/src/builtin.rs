@@ -52,40 +52,57 @@ pub fn default_accept_encoding() -> &'static str {
 /// every feature combination without a heap allocation.
 const ACCEPT_LIST_MAX: usize = 16;
 
-/// Folds `pref_li` into a comma-and-space separated token list.
+/// Folds `pref_li` into a comma-and-space separated ASCII token list.
 ///
 /// A join over an ordered list is linear in the number of codings, while a
 /// `match` over enabled features enumerates their power set; the fold keeps the
 /// cost proportional to the algorithm count instead of exponential in it.
-const fn join_pref_li(pref_li: &[Encoding]) -> ([u8; ACCEPT_LIST_MAX], usize) {
+const fn join_pref_li(pref_li: &[Encoding]) -> Option<([u8; ACCEPT_LIST_MAX], usize)> {
   let mut buf = [0u8; ACCEPT_LIST_MAX];
   let mut len = 0usize;
   let mut idx = 0usize;
   while idx < pref_li.len() {
-    if idx != 0 {
+    let sep = if idx != 0 { 2 } else { 0 };
+    let token = pref_li[idx].as_token().as_bytes();
+    if len + sep + token.len() > ACCEPT_LIST_MAX {
+      return None;
+    }
+    if sep != 0 {
       buf[len] = b',';
       buf[len + 1] = b' ';
       len += 2;
     }
-    let token = pref_li[idx].as_token().as_bytes();
-    assert!(len + token.len() <= ACCEPT_LIST_MAX, "token list overflow");
     let mut byte = 0usize;
     while byte < token.len() {
-      assert!(token[byte].is_ascii(), "token is ASCII");
+      if !token[byte].is_ascii() {
+        return None;
+      }
       buf[len] = token[byte];
       len += 1;
       byte += 1;
     }
     idx += 1;
   }
-  (buf, len)
+  Some((buf, len))
+}
+
+/// Compile-time guarantee that `DEFAULT_PREF_LI` fits [`ACCEPT_LIST_MAX`] and
+/// consists strictly of ASCII token bytes.
+const _: [(); 1] = [(); join_pref_li(DEFAULT_PREF_LI).is_some() as usize];
+
+/// Extracts the validated token list from [`join_pref_li`] in `const` context.
+const fn accept_list_const() -> ([u8; ACCEPT_LIST_MAX], usize) {
+  match join_pref_li(DEFAULT_PREF_LI) {
+    Some(pair) => pair,
+    None => ([0u8; ACCEPT_LIST_MAX], 0),
+  }
 }
 
 /// Token list folded from [`DEFAULT_PREF_LI`] at compile time.
 ///
 /// A `static` rather than a `const` because slicing a constant array is not yet
 /// const-stable; the bytes still come from the compile-time fold.
-static ACCEPT_LIST: ([u8; ACCEPT_LIST_MAX], usize) = join_pref_li(DEFAULT_PREF_LI);
+static ACCEPT_LIST: ([u8; ACCEPT_LIST_MAX], usize) = accept_list_const();
 
 /// One enabled content coding and its settings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

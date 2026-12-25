@@ -91,9 +91,9 @@ pub(crate) fn build_request(field_li: &[HpackField]) -> Option<HeadWithLen> {
     method,
     target,
     head_byte_from_fields(method, target, pseudo.authority, field_byte),
-  );
+  )?;
   for field in &field_li[pseudo_cnt..] {
-    out.push_clean_field(field.name.as_slice(), field.val.as_slice());
+    out.push_clean_field(field.name.as_slice(), field.val.as_slice())?;
   }
 
   Some((
@@ -102,7 +102,7 @@ pub(crate) fn build_request(field_li: &[HpackField]) -> Option<HeadWithLen> {
       host.is_some(),
       Version::Http2,
       content_len,
-    ),
+    )?,
     content_len,
   ))
 }

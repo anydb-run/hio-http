@@ -34,19 +34,15 @@ impl<'a> HeaderView<'a> {
   /// Text of one start-line span recorded by the head that owns this view.
   ///
   /// Start-line spans are not part of `span_li`, so this validates the bytes
-  /// instead of relying on [`HeaderView::new`]'s contract. The scan already
-  /// checked them, so the check never fails in practice; it keeps the method
-  /// safe even if a caller passes a span that did not come from this scan.
-  ///
-  /// # Panics
-  ///
-  /// Panics if `span` lies outside `raw` or covers bytes that are not UTF-8.
+  /// instead of relying on [`HeaderView::new`]'s contract. Returns `""` if
+  /// `span` lies outside `raw` or covers bytes that are not UTF-8.
   #[inline]
   pub fn text(&self, span: Span) -> &'a str {
-    let Ok(s) = from_utf8(span.of(self.raw)) else {
-      panic!("head span is valid UTF-8");
-    };
-    s
+    let slice = self
+      .raw
+      .get(span.start() as usize..span.end() as usize)
+      .unwrap_or(&[]);
+    from_utf8(slice).unwrap_or("")
   }
 
   /// Name and trimmed value of the field at `idx` in wire order.

@@ -1,6 +1,6 @@
 //! Streaming message body and response writer of one HTTP/3 connection.
 
-use core::mem;
+use core::{cell::Cell, mem};
 use std::rc::Rc;
 
 use hio_quic::{QuicConn, QuicSendStream};
@@ -53,8 +53,8 @@ pub(super) struct BodyReader {
   trailer_seen: bool,
   /// Whether the response status forbids a body.
   pub(super) bodyless: bool,
-  /// Whether the body ended cleanly.
-  pub(super) done: bool,
+  /// Whether the body ended cleanly or was explicitly stopped.
+  pub(super) done: Cell<bool>,
 }
 
 impl BodyReader {
@@ -78,7 +78,7 @@ impl BodyReader {
       trailer_li: Vec::new(),
       trailer_seen: false,
       bodyless,
-      done: false,
+      done: Cell::new(false),
     }
   }
 
@@ -99,9 +99,11 @@ impl BodyReader {
   /// `false` means a clean end of stream. Appending into the caller's buffer
   /// lets `read_all` grow one vector instead of allocating a chunk per read.
   async fn read_chunk_into(&mut self, max: usize, out: &mut Vec<u8>) -> Result<bool> {
-    assert!(max > 0, "next_chunk requires a positive chunk size");
+    if max == 0 {
+      return Ok(false);
+    }
     loop {
-      if self.done {
+      if self.done.get() {
         return Ok(false);
       }
       if self.frame_left > 0 {
@@ -177,7 +179,7 @@ impl BodyReader {
 
   /// Validates the final length once the stream ended.
   pub(super) fn finish(&mut self) -> Result<()> {
-    self.done = true;
+    self.done.set(true);
     if !self.bodyless
       && let Some(want) = self.content_length
       && self.read_len != want
@@ -212,6 +214,13 @@ impl BodyReader {
   pub(super) fn take_trailer_li(&mut self) -> Vec<HeaderField> {
     mem::take(&mut self.trailer_li)
   }
+  /// Stops the peer from sending further body bytes and marks cleanup done
+  /// so [`Drop`] does not emit a second `STOP_SENDING`.
+  pub(super) fn stop_sending(&self, code: u64) -> Result<()> {
+    self.done.set(true);
+    self.reader.recv().stop_sending(code)?;
+    Ok(())
+  }
 }
 
 impl Drop for BodyReader {
@@ -219,7 +228,7 @@ impl Drop for BodyReader {
     // An abandoned body must also stop the peer: it may still be filling this
     // stream's flow-control window, and the credit stays reserved until the
     // stream is reset. QPACK cancellation is independent of that.
-    if !self.done {
+    if !self.done.get() {
       self.shared.cancel_stream(self.stream_id);
       let _ = self.reader.recv().stop_sending(code::H3_REQUEST_CANCELLED);
     }
@@ -246,11 +255,7 @@ impl RequestBody {
     }
   }
 
-  /// Next body chunk, or `None` at the end of the stream.
-  ///
-  /// # Panics
-  ///
-  /// Panics when `max` is zero; a chunk request must ask for at least one byte.
+  /// Next body chunk, or `None` at the end of the stream or when `max == 0`.
   ///
   /// # Errors
   ///
@@ -281,8 +286,7 @@ impl RequestBody {
   ///
   /// Returns the stream state failure.
   pub fn stop_sending(&self, code: u64) -> Result<()> {
-    self.body.reader.recv().stop_sending(code)?;
-    Ok(())
+    self.body.stop_sending(code)
   }
 
   /// Declared body length.
