@@ -171,12 +171,9 @@ pub(super) fn finish_request<S: 'static, C: Service<S> + 'static>(
   conn: &mut State,
   slot: &Rc<StreamSlot>,
 ) {
-  let head = slot
-    .extra
-    .head
-    .borrow_mut()
-    .take()
-    .expect("finish_request runs after the head is stored");
+  let Some(head) = slot.extra.head.borrow_mut().take() else {
+    return;
+  };
   let body = mem::take(&mut *slot.extra.body.borrow_mut()).freeze();
   if let Some(want) = slot.extra.content_len.get()
     && want != body.len() as u64

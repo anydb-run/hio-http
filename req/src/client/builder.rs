@@ -1,11 +1,5 @@
 //! Client builder, policy configuration and TLS setup.
 
-#[cfg(feature = "tls")]
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
-use std::sync::Arc;
 use std::{
   cell::{Cell, RefCell},
   rc::Rc,
@@ -255,10 +249,6 @@ impl<D: ReqDriver, C: Clock + 'static> ClientBuilder<D, C> {
 
 /// Builds the connector from the caller configuration or from the trust anchors.
 #[cfg(feature = "tls")]
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
 fn build_tls(
   user_cfg: Option<ClientConfig>,
   root_li: Vec<CertificateDer<'static>>,
@@ -277,7 +267,7 @@ fn build_tls(
       }
       let provider = CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(default_provider()));
+        .unwrap_or_else(|| default_provider().into());
       ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(TlsError::from)?
@@ -286,7 +276,7 @@ fn build_tls(
     }
   };
   apply_tls_policy(&mut cfg, policy);
-  Ok(TlsConnector::new(Arc::new(cfg), pool))
+  Ok(TlsConnector::new(cfg.into(), pool))
 }
 
 /// Applies the ALPN policy and secret extraction to `cfg`.

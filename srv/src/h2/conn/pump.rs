@@ -19,9 +19,10 @@ use hio_trait::{AsyncReadRent, ErrorKind, IoError, IoResult};
 use super::{
   dispatch::{RequestEnv, ServerRole, Shared},
   lifecycle::reset_stream,
-  state::{ServerExtra, ServerSide, State, read_watchdog},
+  state::{ServerExtra, ServerSide, State, end_recv, read_watchdog},
 };
 use crate::{
+  error::SrvError,
   h2::H2Cfg,
   layer::Service,
   server::{App, dur_to_ns, wait_shutdown},
@@ -116,7 +117,15 @@ where
       if st.closed {
         return Ok(None);
       }
-      let slot = Rc::clone(&st.stream_map[&id]);
+      let Some(slot) = st.stream_map.get(&id).cloned() else {
+        st.extra.deadline.remove(&id);
+        continue;
+      };
+      if let Some(queue) = slot.extra.req_queue.borrow_mut().take() {
+        end_recv(&mut st, &slot);
+        queue.fail(SrvError::Timeout);
+        continue;
+      }
       if !reset_stream(&mut ServerRole { shared, env }, &mut st, &slot, CODE_CANCEL) {
         return Ok(None);
       }

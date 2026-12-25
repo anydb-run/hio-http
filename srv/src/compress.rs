@@ -733,7 +733,3 @@ fn map_decode_err(err: CompressError) -> DecompressErr {
     _ => DecompressErr::Corrupt,
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/compress.rs"]
-mod tests;

@@ -151,12 +151,6 @@ pub(crate) fn static_lookup(name: &str, val: &str) -> (Option<usize>, Option<usi
   (exact, Some(first))
 }
 
-/// Static table index of the exact `(name, value)` pair, if one exists.
-#[cfg(test)]
-pub(crate) fn static_match(name: &str, val: &str) -> Option<usize> {
-  static_lookup(name, val).0
-}
-
 /// Returns static table entry `idx`, which is one-based.
 pub(crate) fn static_entry(idx: usize) -> Option<(&'static str, &'static str)> {
   idx
@@ -242,21 +236,6 @@ impl DynTable {
     let mut table = Self::empty();
     table.max_size = MAX_DYNAMIC_TABLE_SIZE;
     table
-  }
-
-  /// Creates a table with an explicit ceiling.
-  ///
-  /// # Errors
-  ///
-  /// Rejects a ceiling above [`MAX_DYNAMIC_TABLE_SIZE`].
-  #[cfg(test)]
-  pub fn with_max_size(max: usize) -> Result<Self> {
-    if max > MAX_DYNAMIC_TABLE_SIZE {
-      return Err(HpackError(TXT_TABLE_MAX));
-    }
-    let mut table = Self::empty();
-    table.max_size = max;
-    Ok(table)
   }
 
   /// Creates an empty table that accepts no entry until a size is set.

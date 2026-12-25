@@ -356,3 +356,108 @@ fn h2_streaming_put_head_length_and_stream_abort() {
     }
   });
 }
+
+#[test]
+fn h2_streaming_body_timeout_delivers_srv_error_timeout() {
+  let (driver, exec, core) = setup();
+  exec.block_on(async {
+    let listener = TcpListener::bind(core.clone(), any_addr()).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let flag = ShutdownFlag::new();
+    let srv_flag = flag.clone();
+    let seen_timeout = Rc::new(Cell::new(false));
+    let seen_err = Rc::new(RefCell::new(None::<String>));
+    let handler_done = Rc::new(Cell::new(false));
+    let h_timeout = Rc::clone(&seen_timeout);
+    let h_err = Rc::clone(&seen_err);
+    let h_done = Rc::clone(&handler_done);
+    let router = Router::new().post("/timeout", move |ctx: Ctx<()>| {
+      let ok = Rc::clone(&h_timeout);
+      let err_slot = Rc::clone(&h_err);
+      let done = Rc::clone(&h_done);
+      async move {
+        let Some(mut body) = ctx.take_stream_body() else {
+          done.set(true);
+          return Response::new(StatusCode::BAD_REQUEST);
+        };
+        let resp = match body.next_chunk().await {
+          Err(SrvError::Timeout) => {
+            ok.set(true);
+            Response::new(StatusCode::REQUEST_TIMEOUT)
+          }
+          other => {
+            *err_slot.borrow_mut() = Some(format!("{other:?}"));
+            Response::new(StatusCode::INTERNAL_SERVER_ERROR)
+          }
+        };
+        done.set(true);
+        resp
+      }
+    });
+
+    let srv_task = spawn_local(async move {
+      let _ = Server::with_listener(listener)
+        .cfg(
+          SrvCfg::new()
+            .with_stream_body(true)
+            .with_body_timeout(Duration::from_millis(50)),
+        )
+        .with_shutdown_flag(srv_flag)
+        .serve(router)
+        .await;
+    });
+
+    let tcp = TcpStream::connect(core, addr).await.expect("connect");
+    let (mut rx, mut tx) = tcp.into_split();
+    let mut enc = HpackEncoder::new();
+    let head = encode_h2_head(&mut enc, "POST", "/timeout", Some(128));
+    let mut wire = LocalBufMut::new();
+    wire.put_slice(PREFACE);
+    wire.put_slice(frame_buf(FRAME_SETTING, 0, 0, &[]).as_slice());
+    wire.put_slice(frame_buf(FRAME_SETTING, FLAG_ACK, 0, &[]).as_slice());
+    wire.put_slice(frame_buf(FRAME_HEADER, FLAG_END_HEADER, 1, head.as_slice()).as_slice());
+    let (res, _) = tx.write_all(wire.freeze()).await;
+    res.expect("write stalling POST headers");
+
+    let mut fr = FrameReader::new();
+    let mut dec = HpackDecoder::new();
+    let mut status_408 = false;
+    while let Ok(Some(frame)) =
+      read_frame_bounded(&mut rx, &mut fr, Some(Duration::from_secs(5))).await
+    {
+      if frame.kind == FRAME_HEADER && frame.id == 1 {
+        let decoded = dec
+          .decode_buf(&frame.payload, 16 * 1024, 64)
+          .expect("decode timeout response");
+        status_408 = decoded
+          .field_li
+          .iter()
+          .any(|f| f.name.as_slice() == b":status" && f.val.as_slice() == b"408");
+        if frame.flag & FLAG_END_STREAM != 0 {
+          break;
+        }
+      } else if (frame.kind == FRAME_DATA && frame.id == 1 && frame.flag & FLAG_END_STREAM != 0)
+        || (frame.kind == FRAME_RST_STREAM && frame.id == 1)
+      {
+        break;
+      }
+    }
+    assert!(handler_done.get(), "handler never completed on timeout");
+    assert!(
+      seen_timeout.get(),
+      "expected SrvError::Timeout, got {:?}",
+      *seen_err.borrow()
+    );
+    assert!(status_408, "expected 408 Request Timeout response");
+
+    drop(tx);
+    driver.inject_signal(SignalKind::Interrupt);
+    for _ in 0..64 {
+      if flag.hit() {
+        break;
+      }
+      yield_now().await;
+    }
+    let _ = srv_task.await;
+  });
+}

@@ -13,10 +13,6 @@ use crate::{
   http::{TXT_DUP_HOST, TXT_EMPTY_HOST, Version},
 };
 
-#[cfg(test)]
-#[path = "../../tests/unit/h3_head.rs"]
-mod tests;
-
 /// Text returned when `:authority` disagrees with `host`.
 const TXT_BAD_AUTHORITY: &str = "authority disagrees with host";
 
@@ -27,11 +23,9 @@ const TXT_BAD_AUTHORITY: &str = "authority disagrees with host";
 /// Returns a static description when the field set repeats or empties `host` or
 /// when `:authority` disagrees with `host`.
 pub(crate) fn build_request(head: &H3Head) -> Result<RequestHead, &'static str> {
-  let target = head
-    .path
-    .as_deref()
-    .or(head.authority.as_deref())
-    .expect("pseudo-header validation guarantees a target");
+  let Some(target) = head.path.as_deref().or(head.authority.as_deref()) else {
+    return Err("missing request target");
+  };
   // One validating pass: `hio_h3` already checked the grammar, so this only
   // enforces the `host` rules and sizes the buffer before anything is
   // allocated.

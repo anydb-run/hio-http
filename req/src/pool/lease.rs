@@ -62,10 +62,10 @@ impl<T> ConnPool<T> {
       match taken {
         IdleTake::Fresh(conn) => {
           return Some(PooledConn {
-            conn: Some(conn),
-            auth: auth.clone(),
+            conn: ManuallyDrop::new(conn),
+            auth: ManuallyDrop::new(auth.clone()),
             site_idx,
-            pool: PoolRef::new(Rc::downgrade(&self.inner)),
+            pool: ManuallyDrop::new(PoolRef::new(Rc::downgrade(&self.inner))),
             reusable: false,
             last_used_ns: 0,
           });
@@ -269,14 +269,14 @@ fn release_weak<T>(weak: Weak<RefCell<PoolInner<T>>>) {
 /// A plain drop, an early return or a panic therefore closes a connection that
 /// may carry a half-written request or a desynchronized response.
 pub struct PooledConn<T> {
-  /// The leased connection, `None` after it was taken out.
-  conn: Option<T>,
+  /// The leased connection, owned until dropped or moved out in `into_conn`.
+  conn: ManuallyDrop<T>,
   /// Site the connection belongs to.
-  auth: SmolAuth,
+  auth: ManuallyDrop<SmolAuth>,
   /// Cached dense site index returned by acquire to skip re-hashing on drop.
   site_idx: Option<usize>,
   /// Pool to return to; a weak lease never keeps a dropped pool alive.
-  pool: PoolRef<T>,
+  pool: ManuallyDrop<PoolRef<T>>,
   /// Whether [`Drop`] may return the connection.
   reusable: bool,
   /// Clock reading stamped by [`Self::mark_reusable`].
@@ -287,19 +287,13 @@ impl<T> PooledConn<T> {
   /// Borrows the leased connection.
   #[inline]
   pub fn conn(&self) -> &T {
-    self
-      .conn
-      .as_ref()
-      .expect("a live lease holds its connection")
+    &self.conn
   }
 
   /// Mutably borrows the leased connection.
   #[inline]
   pub fn conn_mut(&mut self) -> &mut T {
-    self
-      .conn
-      .as_mut()
-      .expect("a live lease holds its connection")
+    &mut self.conn
   }
 
   /// Marks the connection healthy and stamps the moment it goes idle.
@@ -321,23 +315,40 @@ impl<T> PooledConn<T> {
 
   /// Takes the connection out, leaving the pool untouched.
   #[inline]
-  pub fn into_conn(mut self) -> T {
-    self.reusable = false;
-    self.conn.take().expect("a live lease holds its connection")
+  pub fn into_conn(self) -> T {
+    let mut this = ManuallyDrop::new(self);
+    // SAFETY: `this` is wrapped in `ManuallyDrop`, so `Drop` will not run
+    // again; we drop `auth` and `pool` in place and move `conn` out once.
+    unsafe {
+      ManuallyDrop::drop(&mut this.auth);
+      ManuallyDrop::drop(&mut this.pool);
+      ManuallyDrop::take(&mut this.conn)
+    }
   }
 }
 
 impl<T> Drop for PooledConn<T> {
   fn drop(&mut self) {
-    if !self.reusable {
+    if self.reusable {
+      // SAFETY: `Drop` runs at most once, so none of `conn`, `pool`, or
+      // `auth` have been taken or dropped before here.
+      unsafe {
+        let conn = ManuallyDrop::take(&mut self.conn);
+        let pool = self.pool.upgrade();
+        ManuallyDrop::drop(&mut self.pool);
+        let auth = ManuallyDrop::take(&mut self.auth);
+        if let Some(pool) = pool {
+          let evicted = park_lease(pool, &auth, self.site_idx, conn, self.last_used_ns);
+          drop(evicted);
+        }
+      }
       return;
     }
-    let conn = self.conn.take().expect("a live lease holds its connection");
-    let Some(pool) = self.pool.upgrade() else {
-      return;
-    };
-    let last_used_ns = self.last_used_ns;
-    let evicted = park_lease(pool, &self.auth, self.site_idx, conn, last_used_ns);
-    drop(evicted);
+    // SAFETY: `Drop` runs at most once and `into_conn` suppresses `Drop`.
+    unsafe {
+      ManuallyDrop::drop(&mut self.conn);
+      ManuallyDrop::drop(&mut self.auth);
+      ManuallyDrop::drop(&mut self.pool);
+    }
   }
 }

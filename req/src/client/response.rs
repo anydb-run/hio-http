@@ -24,15 +24,11 @@ use crate::{
 };
 
 /// Owned response head.
-#[expect(
-  clippy::large_enum_variant,
-  reason = "H2Head inlines sixteen fields so a common header block never touches the heap; boxing it would add the per-response allocation this avoids"
-)]
 pub(super) enum HeadView {
   /// HTTP/1.1 head, stored inline with 8 inline header spans.
   H1(Head),
   /// HTTP/2 head.
-  H2(H2Head),
+  H2(Box<H2Head>),
 }
 
 impl HeadView {

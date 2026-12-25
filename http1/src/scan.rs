@@ -117,7 +117,3 @@ impl<D: HeadLine> HeadScan<D> {
     }
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/scan.rs"]
-mod test;

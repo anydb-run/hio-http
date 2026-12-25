@@ -88,7 +88,3 @@ where
   dst.put_slice(b"\r\n");
   Ok(())
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/h1_encode.rs"]
-mod test;

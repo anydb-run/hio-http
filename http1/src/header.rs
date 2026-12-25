@@ -43,7 +43,10 @@ impl<'a> HeaderView<'a> {
   /// Panics if `span` lies outside `raw` or covers bytes that are not UTF-8.
   #[inline]
   pub fn text(&self, span: Span) -> &'a str {
-    from_utf8(span.of(self.raw)).expect("head span is valid UTF-8")
+    let Ok(s) = from_utf8(span.of(self.raw)) else {
+      panic!("head span is valid UTF-8");
+    };
+    s
   }
 
   /// Name and trimmed value of the field at `idx` in wire order.

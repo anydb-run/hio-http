@@ -76,11 +76,7 @@ where
       Either::Left(()) => return false,
       Either::Right(HeadStep::Release) => {}
       Either::Right(HeadStep::Chunk(Some(data))) => pending.push(data),
-      // `tx_cnt` counts every live sender, so a still-open channel cannot
-      // report its senders gone.
-      Either::Right(HeadStep::Chunk(None)) => {
-        unreachable!("a channel with live senders cannot be closed")
-      }
+      Either::Right(HeadStep::Chunk(None)) => break,
     }
   }
   true

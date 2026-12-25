@@ -201,10 +201,11 @@ pub fn frame_head(len: usize, kind: u8, flag: u8, id: u32) -> [u8; FRAME_HEAD_LE
 /// Panics when `dst.len() < FRAME_HEAD_LEN`.
 #[inline]
 pub fn stamp_frame_head(dst: &mut [u8], kind: u8, flag: u8, id: u32) {
-  let len = dst
-    .len()
-    .checked_sub(FRAME_HEAD_LEN)
-    .expect("pre-framed buffer shorter than 9-byte header");
+  assert!(
+    dst.len() >= FRAME_HEAD_LEN,
+    "pre-framed buffer shorter than 9-byte header"
+  );
+  let len = dst.len() - FRAME_HEAD_LEN;
   dst[..FRAME_HEAD_LEN].copy_from_slice(&frame_head(len, kind, flag, id));
 }
 

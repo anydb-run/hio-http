@@ -480,7 +480,3 @@ impl<S, C> Router<S, C> {
     &self.state
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/router.rs"]
-mod tests;

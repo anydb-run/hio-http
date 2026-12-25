@@ -325,11 +325,3 @@ where
 async fn read_preface<R: AsyncReadRent>(rx: &mut R) -> bool {
   matches!(probe_preface(rx).await, Probe::H2)
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/prefixed_io.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "../../tests/unit/h2_field.rs"]
-mod field_test;

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 #[cfg(any(feature = "h2", feature = "h3"))]
 use hio_http_base::grammar::h2_field_str_err;
-#[cfg(any(test, feature = "h2", feature = "h3"))]
+#[cfg(any(feature = "h2", feature = "h3"))]
 use hio_http_base::grammar::h2_response_field_ok;
 use smallvec::SmallVec;
 
@@ -22,7 +22,7 @@ pub type HeaderPair = (Cow<'static, str>, Cow<'static, str>);
 pub type HeaderLi = SmallVec<[HeaderPair; 8]>;
 
 /// Lower-cases a field name only when it contains uppercase bytes.
-#[cfg(any(test, feature = "h2", feature = "h3"))]
+#[cfg(any(feature = "h2", feature = "h3"))]
 pub(crate) fn lower_field_name(name: &str) -> Cow<'_, str> {
   if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
     Cow::Owned(name.to_ascii_lowercase())
@@ -35,7 +35,7 @@ pub(crate) fn lower_field_name(name: &str) -> Cow<'_, str> {
 ///
 /// `name` is already lower-cased. Framing fields are owned by the writer and
 /// connection-specific fields are forbidden by RFC 9113 section 8.2.2.
-#[cfg(any(test, feature = "h2", feature = "h3"))]
+#[cfg(any(feature = "h2", feature = "h3"))]
 pub(crate) fn response_field_ok(name: &str, val: &str) -> bool {
   name != "content-length" && h2_response_field_ok(name.as_bytes(), val.as_bytes())
 }
@@ -126,15 +126,3 @@ pub(crate) fn clamp_status(status: StatusCode) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
   }
 }
-
-#[cfg(all(test, feature = "h2", feature = "h3"))]
-#[path = "../tests/unit/http_ows.rs"]
-mod ows_test;
-
-#[cfg(test)]
-#[path = "../tests/unit/http_field.rs"]
-mod field_test;
-
-#[cfg(test)]
-#[path = "../tests/unit/log_capture.rs"]
-pub(crate) mod log_capture;

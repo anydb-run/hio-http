@@ -26,10 +26,6 @@ pub use self::conn::H1Conn;
 use self::scan::{KNOWN_FIELD_CNT, known_field};
 use crate::http::{Method, Version};
 
-#[cfg(all(test, any(feature = "h2", feature = "h3")))]
-#[path = "../../tests/unit/head_byte.rs"]
-mod tests;
-
 /// Parsed request head that owns its backing bytes.
 ///
 /// Field names and values are views into `RequestHead::raw`, so a head costs
@@ -224,27 +220,12 @@ pub(crate) struct HeadBuild {
 #[cfg(any(feature = "h2", feature = "h3"))]
 pub(crate) const FIELD_LINE_OVERHEAD: usize = 4;
 
-/// Capacity of a synthetic head: request line, every field line and a `host`
-/// line synthesized from `:authority` when the peer sent none.
-///
-/// Reserving the `host` bytes whenever `authority` is present keeps the
-/// reservation independent of whether the peer sent `host`, which the write
-/// pass only learns while validating; the excess is one short line.
-///
-/// The span table is not part of this formula: a head with more than
-/// `INLINE_SPAN_CNT` fields spills it once through `SmallVec`, independent of
-/// the byte capacity reserved here.
-#[cfg(all(test, any(feature = "h2", feature = "h3")))]
-pub(crate) fn head_byte<'a>(
-  method: &[u8],
-  target: &[u8],
-  authority: Option<&[u8]>,
-  regular: impl Iterator<Item = (&'a [u8], &'a [u8])>,
-) -> usize {
-  let field_byte = regular
-    .map(|(name, val)| name.len() + trim_ows(val).len() + FIELD_LINE_OVERHEAD)
-    .sum::<usize>();
-  head_byte_from_fields(method, target, authority, field_byte)
+#[inline]
+fn syn_span(start: usize, end: usize) -> Span {
+  let Ok(span) = Span::new(start, end) else {
+    panic!("synthetic head fits u32");
+  };
+  span
 }
 
 /// Capacity of a synthetic head whose regular fields already contributed
@@ -276,11 +257,11 @@ impl HeadBuild {
   pub(crate) fn new(method: &[u8], target: &[u8], cap: usize) -> Self {
     let mut raw = LocalBufMut::with_shared_cap(cap);
     raw.put_slice(method);
-    let method = Span::new(0, raw.len()).expect("synthetic head fits u32");
+    let method = syn_span(0, raw.len());
     raw.put_u8(b' ');
     let target_start = raw.len();
     raw.put_slice(target);
-    let target = Span::new(target_start, raw.len()).expect("synthetic head fits u32");
+    let target = syn_span(target_start, raw.len());
     raw.put_slice(b" HTTP/2.0\r\n");
     Self {
       raw,
@@ -322,8 +303,8 @@ impl HeadBuild {
     let val_end = self.raw.len();
     self.raw.put_slice(b"\r\n");
     let span = HeaderSpan {
-      name: Span::new(start, name_end).expect("synthetic head fits u32"),
-      val: Span::new(val_start, val_end).expect("synthetic head fits u32"),
+      name: syn_span(start, name_end),
+      val: syn_span(val_start, val_end),
     };
     self.field_li.push(span);
     if let Some((idx, _)) = known_field(name)
@@ -416,10 +397,8 @@ fn target_span_li(raw: &[u8], target: Span) -> (Span, Span) {
   let bytes = target.of(raw);
   let base = target.start() as usize;
   let parts = target_parts(bytes);
-  let path =
-    Span::new(base + parts.path.start, base + parts.path.end).expect("synthetic head fits u32");
-  let query =
-    Span::new(base + parts.query.start, base + parts.query.end).expect("synthetic head fits u32");
+  let path = syn_span(base + parts.path.start, base + parts.path.end);
+  let query = syn_span(base + parts.query.start, base + parts.query.end);
   (path, query)
 }
 

@@ -399,3 +399,52 @@ fn reclaim_without_context_is_rejected() {
     Err(ReqError::Exec(ExecError::NoExecutor))
   ));
 }
+
+#[test]
+fn front_stamp_promotion_and_slot_reuse() {
+  let pool = ConnPool::with_cfg(
+    PoolCfg::new()
+      .with_max_idle_per_site(4)
+      .with_max_idle_total(3)
+      .with_idle_timeout(Duration::from_nanos(1_000)),
+  );
+  let a = site();
+  let b = other_site();
+  let c = SmolAuth::new(Scheme::Http, "third.example.com", None).expect("valid host");
+
+  // Park a at 300 and b at 200 (b is globally oldest), then park an older a at
+  // 50 so a's front is promoted ahead of b(200). Parking c at 400 must evict
+  // a(50) rather than b(200).
+  pool.put_idle(a.clone(), TestConn(1), 300);
+  pool.put_idle(b.clone(), TestConn(2), 200);
+  pool.put_idle(a.clone(), TestConn(3), 50);
+  assert_eq!(pool.idle_cnt(), 3);
+  pool.put_idle(c.clone(), TestConn(4), 400);
+  assert_eq!(pool.idle_cnt(), 3);
+  assert_eq!(
+    pool.try_acquire(&a, 400).expect("site a survived").conn(),
+    &TestConn(1)
+  );
+  assert_eq!(
+    pool.try_acquire(&b, 400).expect("site b survived").conn(),
+    &TestConn(2)
+  );
+  assert_eq!(
+    pool.try_acquire(&c, 400).expect("site c survived").conn(),
+    &TestConn(4)
+  );
+
+  // Expire all entries and park new sites cleanly across warm/reclaimed slots.
+  assert_eq!(pool.reclaim_at(2_000), 0);
+  for step in 1_u32..16 {
+    pool.put_idle(a.clone(), TestConn(step), u64::from(step) * 10);
+    assert_eq!(
+      pool
+        .try_acquire(&a, u64::from(step) * 10)
+        .expect("fresh conn")
+        .into_conn(),
+      TestConn(step)
+    );
+  }
+  assert_eq!(pool.idle_cnt(), 0);
+}

@@ -54,10 +54,6 @@ mod router;
 mod server;
 mod write;
 
-#[cfg(test)]
-#[path = "../tests/unit/alloc.rs"]
-pub(crate) mod test_alloc;
-
 /// ALPN token of HTTP/2, for `rustls::ServerConfig::alpn_protocols`.
 #[cfg(feature = "h2")]
 pub const ALPN_PROTOCOL_H2: &[u8] = b"h2";

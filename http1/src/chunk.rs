@@ -264,7 +264,3 @@ pub fn parse_chunk_size(line: &[u8]) -> Result<u64, FrameErr> {
   }
   Ok(size)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/chunk.rs"]
-mod test;

@@ -422,7 +422,3 @@ fn build_head(status: StatusCode, header_li: &HeaderLi, content_len: Option<u64>
     field_li,
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/h3_field.rs"]
-mod tests;

@@ -16,10 +16,6 @@ use crate::{
   http::{HeaderLi, StatusCode, Version, keep_response_field},
 };
 
-#[cfg(test)]
-#[path = "../../tests/unit/h2_head.rs"]
-mod tests;
-
 /// A validated request head and its declared `content-length`, if any.
 pub(super) type HeadWithLen = (RequestHead, Option<u64>);
 

@@ -194,7 +194,9 @@ impl<S: AsyncReadRent + AsyncWriteRentVec> H1Conn<S> {
         Ok(out.freeze())
       }
       // A request head never frames its body by stream end.
-      BodyMode::Eof => unreachable!("request head framing has no EOF-delimited body"),
+      BodyMode::Eof => Err(SrvError::BadRequest(
+        "unsupported EOF-delimited request body",
+      )),
     }
   }
 

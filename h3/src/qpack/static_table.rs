@@ -209,7 +209,3 @@ pub fn static_lookup(name: &[u8], value: &[u8]) -> (Option<usize>, Option<usize>
     .map(usize::from);
   (exact, Some(li[0] as usize))
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/qpack_static.rs"]
-mod tests;

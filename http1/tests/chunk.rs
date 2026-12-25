@@ -1,17 +1,11 @@
-//! Chunk-size line grammar and limits.
-//!
-//! A chunk-size line must fit the head budget including its CRLF even when the
-//! whole line already sits in the read window, so a window grown by a previous
-//! body read cannot smuggle an oversized line past the limit.
+//! Chunk-size line grammar and limits through [`BodyReader`].
 
 use std::{collections::VecDeque, future::Future, ptr::copy_nonoverlapping};
 
 use hio_exec::Executor;
+use hio_http1::{BodyMode, BodyReader, FrameErr, H1Cfg, parse_chunk_size};
 use hio_mock::MockDriver;
 use hio_trait::{AsyncReadRent, BufResult, DriverCfg, ErrorKind, IoBufMut, IoError};
-
-use super::{ChunkCfg, ChunkDecoder, parse_chunk_size};
-use crate::{FrameErr, Recv};
 
 /// One scripted read outcome.
 enum Step {
@@ -70,13 +64,11 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 }
 
 /// Chunk config with a 64-byte head budget for the scripted cases.
-fn cfg() -> ChunkCfg {
-  ChunkCfg {
-    max_head_len: 64,
-    max_header_cnt: 8,
-    read_chunk: 256,
-    read_timeout: None,
-  }
+fn cfg() -> H1Cfg {
+  H1Cfg::new()
+    .with_max_head_len(64)
+    .with_max_header_cnt(8)
+    .with_read_chunk(256)
 }
 
 #[test]
@@ -98,31 +90,27 @@ fn chunk_size_rejects_bad_input() {
 
 #[test]
 fn oversized_chunk_size_line_is_rejected() {
-  // 98 hex-ish bytes plus CRLF, well over the 64-byte budget.
   let mut line = vec![b'a'; 98];
   line.extend_from_slice(b"\r\n");
   let mut io = ScriptIo::new([Step::Bytes(line)]);
-  let mut recv = Recv::new();
-  let mut dec = ChunkDecoder::new();
-  dec.start_chunked();
+  let mut reader = BodyReader::new(cfg());
+  reader.start(BodyMode::Chunked);
 
-  let err = block_on(dec.next_chunk(&mut recv, &mut io, cfg())).expect_err("line too long");
+  let err = block_on(reader.read_body_chunk(&mut io)).expect_err("line too long");
   assert!(matches!(err, FrameErr::TooLarge));
 }
 
 #[test]
 fn in_budget_chunk_size_line_is_accepted() {
-  // A 60-byte line (1-byte hex size, 56-byte extension and CRLF) plus its body.
   let mut wire = Vec::with_capacity(61);
   wire.extend_from_slice(b"1;");
   wire.extend_from_slice(&[b'a'; 56]);
   wire.extend_from_slice(b"\r\nx");
   let mut io = ScriptIo::new([Step::Bytes(wire)]);
-  let mut recv = Recv::new();
-  let mut dec = ChunkDecoder::new();
-  dec.start_chunked();
+  let mut reader = BodyReader::new(cfg());
+  reader.start(BodyMode::Chunked);
 
-  let body = block_on(dec.next_chunk(&mut recv, &mut io, cfg()))
+  let body = block_on(reader.read_body_chunk(&mut io))
     .expect("valid line")
     .expect("data chunk");
   assert_eq!(body, b"x");
@@ -132,10 +120,9 @@ fn in_budget_chunk_size_line_is_accepted() {
 fn first_chunk(wire: &[u8], frag: usize) -> Vec<u8> {
   let step_li = wire.chunks(frag).map(|part| Step::Bytes(part.to_vec()));
   let mut io = ScriptIo::new(step_li);
-  let mut recv = Recv::new();
-  let mut dec = ChunkDecoder::new();
-  dec.start_chunked();
-  block_on(dec.next_chunk(&mut recv, &mut io, cfg()))
+  let mut reader = BodyReader::new(cfg());
+  reader.start(BodyMode::Chunked);
+  block_on(reader.read_body_chunk(&mut io))
     .expect("valid line")
     .expect("data chunk")
     .to_vec()
@@ -143,8 +130,6 @@ fn first_chunk(wire: &[u8], frag: usize) -> Vec<u8> {
 
 #[test]
 fn a_long_chunk_size_line_survives_one_byte_reads() {
-  // The size line is 43 bytes; feeding it one byte per read must land on the
-  // same chunk boundary as feeding it whole.
   let mut wire = Vec::from(&b"1;"[..]);
   wire.extend_from_slice(&[b'a'; 40]);
   wire.extend_from_slice(b"\r\nx");

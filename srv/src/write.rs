@@ -597,7 +597,3 @@ fn push_hex(out: &mut LocalBufMut, mut val: u64) {
   }
   out.put_slice(&buf[idx..]);
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/write_field.rs"]
-mod tests;

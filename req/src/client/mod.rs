@@ -455,9 +455,9 @@ impl<D: ReqDriver, C: Clock + 'static> Client<D, C> {
       .flatten();
     let spec = h1_head_spec(req, auto);
     {
-      let conn = lease
-        .conn_mut()
-        .expect("a lease released by its body is never reused");
+      let Some(conn) = lease.conn_mut() else {
+        return Err(ReqError::UnexpectedEof);
+      };
       match &req.body {
         Body::Empty => {
           conn.send_head_with(spec).await?;
@@ -480,9 +480,9 @@ impl<D: ReqDriver, C: Clock + 'static> Client<D, C> {
         }
       }
     }
-    let conn = lease
-      .conn_mut()
-      .expect("a lease released by its body is never reused");
+    let Some(conn) = lease.conn_mut() else {
+      return Err(ReqError::UnexpectedEof);
+    };
     conn.set_read_timeout(read_timeout);
     let head = conn.read_final_head(is_head).await?;
     // A protocol switch leaves HTTP/1.1 framing, and a request that asked for
@@ -549,7 +549,7 @@ impl<D: ReqDriver, C: Clock + 'static> Client<D, C> {
     }
     let head = h2_read_timed(&conn, read_timeout, stream.recv_head()).await?;
     let status = StatusCode::from_u16(head.status());
-    let head_view = HeadView::H2(head);
+    let head_view = HeadView::H2(Box::new(head));
     #[cfg(feature = "compress")]
     let decode = {
       let decode = self.core.cfg.auto_decompress && auto_decode(req) && !status.is_bodyless();

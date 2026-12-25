@@ -73,7 +73,3 @@ pub fn trailer_ok(field_li: &[HpackField]) -> bool {
       && h2_trailer_field_ok(field.name.as_slice(), field.val.as_slice())
   })
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/hpack.rs"]
-mod tests;

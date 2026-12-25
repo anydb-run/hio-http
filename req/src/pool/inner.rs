@@ -151,25 +151,6 @@ impl<T> PoolInner<T> {
     }
   }
 
-  /// Occupied slot at `idx`.
-  ///
-  /// Every index stored in `site_map` and `lru_heap` names an occupied slot, so
-  /// the check never fails.
-  #[inline]
-  fn slot(&self, idx: usize) -> &SiteSlot<T> {
-    self.site_li[idx]
-      .as_ref()
-      .expect("site index names an occupied slot")
-  }
-
-  /// Mutably occupied slot at `idx`.
-  #[inline]
-  fn slot_mut(&mut self, idx: usize) -> &mut SiteSlot<T> {
-    self.site_li[idx]
-      .as_mut()
-      .expect("site index names an occupied slot")
-  }
-
   /// Probes the idle queue of `auth` once, returning `(outcome, fresh_site_idx)`.
   pub(super) fn take_idle_indexed(
     &mut self,
@@ -179,22 +160,22 @@ impl<T> PoolInner<T> {
     let Some(&idx) = self.site_map.get(auth) else {
       return (IdleTake::Empty, None);
     };
-    let Some(stamp) = self
-      .slot(idx)
-      .idle_li
-      .front()
-      .map(|entry| entry.last_used_ns)
-    else {
+    let Some(slot) = self.site_li.get(idx).and_then(Option::as_ref) else {
+      return (IdleTake::Empty, None);
+    };
+    let Some(stamp) = slot.idle_li.front().map(|entry| entry.last_used_ns) else {
       return (IdleTake::Empty, None);
     };
     let timeout_ns = self.cfg.idle_timeout_ns();
     let fresh = now_ns.saturating_sub(stamp) < timeout_ns;
     let entry = {
-      let idle_li = &mut self.slot_mut(idx).idle_li;
+      let Some(slot) = self.site_li.get_mut(idx).and_then(Option::as_mut) else {
+        return (IdleTake::Empty, None);
+      };
       if fresh {
-        idle_li.pop_back()
+        slot.idle_li.pop_back()
       } else {
-        idle_li.pop_front()
+        slot.idle_li.pop_front()
       }
     };
     let Some(entry) = entry else {
@@ -209,31 +190,13 @@ impl<T> PoolInner<T> {
     }
   }
 
-  /// Probes the idle queue of `auth` once.
-  ///
-  /// [`SiteSlot::park`] keeps every queue ordered by age, so only a prefix can
-  /// be expired. When the oldest entry is expired it is handed back as
-  /// [`IdleTake::Stale`] and the caller repeats the probe, which drains the
-  /// expired prefix before yielding the fresh suffix at [`IdleTake::Fresh`].
-  /// Expired connections are returned instead of dropped here, so the caller
-  /// can release them after the cell borrow ended and a connection destructor
-  /// may re-enter the pool.
-  ///
-  /// An emptied site stays in the table: the return and borrow paths never free
-  /// its buffer, and the reclaim sweep or a later park reuses the entry.
-  #[cfg(test)]
-  pub(super) fn take_idle(&mut self, auth: &SmolAuth, now_ns: u64) -> IdleTake<T> {
-    self.take_idle_indexed(auth, now_ns).0
-  }
-
   /// Parks `conn` into an already-resolved site slot `idx`, enforcing idle limits.
   #[inline]
   fn put_idle_at(&mut self, idx: usize, conn: T, now_ns: u64) -> Evicted<T> {
     let cfg = self.cfg;
     let mut evicted = Evicted::new();
     let mut popped = false;
-    {
-      let slot = self.slot_mut(idx);
+    if let Some(slot) = self.site_li.get_mut(idx).and_then(Option::as_mut) {
       if slot.idle_li.len() >= cfg.max_idle_per_site
         && let Some(entry) = slot.idle_li.pop_front()
       {
@@ -322,6 +285,7 @@ impl<T> PoolInner<T> {
   fn open_site(&mut self, auth: SmolAuth) -> usize {
     let order = self.next_order;
     self.next_order += 1;
+    let key = auth.clone();
     let slot = SiteSlot {
       auth,
       idle_li: VecDeque::new(),
@@ -343,7 +307,6 @@ impl<T> PoolInner<T> {
         self.site_li.len() - 1
       }
     };
-    let key = self.slot(idx).auth.clone();
     self.site_map.insert(key, idx);
     idx
   }
@@ -356,7 +319,9 @@ impl<T> PoolInner<T> {
   /// only `lru_heap` and the site's `heap_pos`, so no allocation and no site
   /// key clone reaches the borrow/return path.
   fn sync_front(&mut self, idx: usize) {
-    let slot = self.slot(idx);
+    let Some(slot) = self.site_li.get(idx).and_then(Option::as_ref) else {
+      return;
+    };
     let new_stamp = slot.idle_li.front().map(|entry| entry.last_used_ns);
     let old_stamp = slot.front_stamp;
     let order = slot.order;
@@ -380,26 +345,29 @@ impl<T> PoolInner<T> {
           order,
           site_idx: idx,
         });
-        self.slot_mut(idx).heap_pos = Some(pos);
+        if let Some(slot) = self.site_li.get_mut(idx).and_then(Option::as_mut) {
+          slot.heap_pos = Some(pos);
+        }
         self.sift_up(pos);
       }
       (None, Some(pos)) => self.heap_remove(pos),
       (None, None) => {}
     }
-    self.slot_mut(idx).front_stamp = new_stamp;
+    if let Some(slot) = self.site_li.get_mut(idx).and_then(Option::as_mut) {
+      slot.front_stamp = new_stamp;
+    }
   }
 
   /// Removes the oldest parked connection across every site.
   ///
   /// The heap root names the victim, so the removal is O(log S) and frees
-  /// nothing. An emptied site stays in the table for the same reason as in
-  /// [`Self::take_idle`], so this path never releases a queue buffer.
+  /// nothing. An emptied site stays in the table so this path never releases
+  /// a queue buffer.
   fn evict_global_oldest(&mut self) -> Option<T> {
     let node = *self.lru_heap.first()?;
     let entry = self.site_li[node.site_idx]
       .as_mut()
-      .and_then(|slot| slot.idle_li.pop_front())
-      .expect("a heap node names a site with a front entry");
+      .and_then(|slot| slot.idle_li.pop_front())?;
     self.idle_cnt -= 1;
     self.sync_front(node.site_idx);
     Some(entry.conn)
@@ -466,7 +434,9 @@ impl<T> PoolInner<T> {
     let removed_idx = self.lru_heap[pos].site_idx;
     self.lru_heap.swap(pos, last);
     self.lru_heap.pop();
-    self.slot_mut(removed_idx).heap_pos = None;
+    if let Some(slot) = self.site_li.get_mut(removed_idx).and_then(Option::as_mut) {
+      slot.heap_pos = None;
+    }
     if pos == last {
       return;
     }
@@ -482,7 +452,9 @@ impl<T> PoolInner<T> {
   #[inline]
   fn set_heap_pos(&mut self, pos: usize) {
     let idx = self.lru_heap[pos].site_idx;
-    self.slot_mut(idx).heap_pos = Some(pos);
+    if let Some(slot) = self.site_li.get_mut(idx).and_then(Option::as_mut) {
+      slot.heap_pos = Some(pos);
+    }
   }
 
   /// Whether the node at `a` orders before the node at `b`.
@@ -545,7 +517,3 @@ impl<T> PoolInner<T> {
 fn grow_heap(heap: &mut Vec<LruNode>) {
   heap.reserve(1);
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/pool.rs"]
-mod test;

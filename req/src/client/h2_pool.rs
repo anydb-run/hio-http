@@ -65,52 +65,47 @@ impl<D: ReqDriver> H2Site<D> {
   }
 
   /// Borrows the entry at `idx`.
-  fn entry(&self, idx: usize) -> &H2Entry<D> {
-    self.slot_li[idx]
-      .as_ref()
-      .expect("a live index names an occupied slot")
+  fn entry(&self, idx: usize) -> Option<&H2Entry<D>> {
+    self.slot_li.get(idx).and_then(Option::as_ref)
   }
 
   /// Mutably borrows the entry at `idx`.
-  fn entry_mut(&mut self, idx: usize) -> &mut H2Entry<D> {
-    self.slot_li[idx]
-      .as_mut()
-      .expect("a live index names an occupied slot")
+  fn entry_mut(&mut self, idx: usize) -> Option<&mut H2Entry<D>> {
+    self.slot_li.get_mut(idx).and_then(Option::as_mut)
   }
 
   /// Unlinks the occupied slot at `idx` from the LRU.
   fn unlink(&mut self, idx: usize) {
-    let (prev, next) = {
-      let entry = self.entry(idx);
-      (entry.prev.get(), entry.next.get())
+    let Some((prev, next)) = self.entry(idx).map(|e| (e.prev.get(), e.next.get())) else {
+      return;
     };
     if prev == NONE {
       self.head = next;
-    } else {
-      self.entry(prev).next.set(next);
+    } else if let Some(entry) = self.entry(prev) {
+      entry.next.set(next);
     }
     if next == NONE {
       self.tail = prev;
-    } else {
-      self.entry(next).prev.set(prev);
+    } else if let Some(entry) = self.entry(next) {
+      entry.prev.set(prev);
     }
-    let entry = self.entry_mut(idx);
-    entry.prev.set(NONE);
-    entry.next.set(NONE);
+    if let Some(entry) = self.entry_mut(idx) {
+      entry.prev.set(NONE);
+      entry.next.set(NONE);
+    }
   }
 
   /// Appends the occupied slot at `idx` as the most recently used one.
   fn push_back(&mut self, idx: usize) {
     let tail = self.tail;
-    {
-      let entry = self.entry_mut(idx);
+    if let Some(entry) = self.entry_mut(idx) {
       entry.prev.set(tail);
       entry.next.set(NONE);
     }
     if tail == NONE {
       self.head = idx;
-    } else {
-      self.entry_mut(tail).next.set(idx);
+    } else if let Some(entry) = self.entry_mut(tail) {
+      entry.next.set(idx);
     }
     self.tail = idx;
   }
@@ -127,9 +122,9 @@ impl<D: ReqDriver> H2Site<D> {
   /// Removes the occupied slot at `idx` and recycles its index.
   pub(super) fn remove(&mut self, idx: usize) {
     self.unlink(idx);
-    let entry = self.slot_li[idx]
-      .take()
-      .expect("a live index names an occupied slot");
+    let Some(entry) = self.slot_li.get_mut(idx).and_then(Option::take) else {
+      return;
+    };
     self.map.remove(&entry.auth);
     self.free_li.push(idx);
   }
@@ -171,7 +166,7 @@ impl<D: ReqDriver> H2Site<D> {
   pub(super) fn lookup(&mut self, auth: &SmolAuth) -> Option<Rc<H2Conn<H2Sock<D>>>> {
     let idx = *self.map.get(auth)?;
     let conn = {
-      let entry = self.entry(idx);
+      let entry = self.entry(idx)?;
       if entry.conn.is_usable() {
         entry.idle_ns.set(0);
         Some(Rc::clone(&entry.conn))

@@ -174,7 +174,10 @@ impl RequestHead {
   /// Request method as UTF-8.
   #[inline]
   pub fn method_str(&self) -> &str {
-    from_utf8(&self.method).expect("validated token is ASCII")
+    let Ok(s) = from_utf8(&self.method) else {
+      panic!("validated token is ASCII");
+    };
+    s
   }
 
   /// Request path as UTF-8, or `/` for a CONNECT request.

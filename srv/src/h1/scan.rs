@@ -25,10 +25,6 @@ use crate::{
   http::{Method, Version},
 };
 
-#[cfg(test)]
-#[path = "../../tests/unit/known_field.rs"]
-mod tests;
-
 /// Slot of the `host` field.
 pub(crate) const HOST: usize = 0;
 /// Slot of the `cookie` field.

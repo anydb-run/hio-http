@@ -63,6 +63,8 @@ pub struct Decoder {
   pending: Vec<u8>,
   /// Bytes of a split encoder-stream instruction.
   inbuf: Vec<u8>,
+  /// Expected byte length of the buffered encoder instruction (`0` until header completes).
+  inbuf_need: usize,
   /// Insert count already reported by an increment.
   acked_cnt: u64,
   /// Streams currently waiting for a Required Insert Count.
@@ -82,6 +84,7 @@ impl Decoder {
       max_field_byte,
       pending: Vec::new(),
       inbuf: Vec::new(),
+      inbuf_need: 0,
       acked_cnt: 0,
       blocked_li: Vec::new(),
     }
@@ -109,29 +112,40 @@ impl Decoder {
   pub fn feed_encoder(&mut self, data: &[u8]) -> Result<()> {
     let mut offset = 0_usize;
     if !self.inbuf.is_empty() {
-      while offset < data.len() && !self.inbuf.is_empty() {
-        let space = ENCODER_INBUF_MAX.saturating_sub(self.inbuf.len());
-        let take = space.min(data.len() - offset);
-        self.inbuf.extend_from_slice(&data[offset..offset + take]);
-        offset += take;
-        let mut consumed = 0_usize;
-        loop {
-          let mut reader = Reader::new(&self.inbuf[consumed..]);
-          if reader.is_empty() {
+      loop {
+        if self.inbuf.len() < self.inbuf_need {
+          let take = (self.inbuf_need - self.inbuf.len()).min(data.len() - offset);
+          self.inbuf.extend_from_slice(&data[offset..offset + take]);
+          offset += take;
+          if self.inbuf.len() < self.inbuf_need {
             break;
           }
-          let instr = match parse_encoder(&mut reader) {
-            Ok(instr) => instr,
-            Err(Error::Quic(QuicError::Short)) => break,
-            Err(err) => return Err(err),
-          };
-          consumed += reader.pos();
-          self.apply(instr)?;
         }
-        if consumed > 0 {
-          self.inbuf.drain(..consumed);
-        } else if offset < data.len() {
-          return Err(Error::Qpack("encoder instruction too large"));
+        match probe_encoder_need(&self.inbuf)? {
+          Some(need) if self.inbuf.len() >= need => {
+            let mut reader = Reader::new(&self.inbuf);
+            let instr = parse_encoder(&mut reader)?;
+            self.apply(instr)?;
+            self.inbuf.clear();
+            self.inbuf_need = 0;
+            break;
+          }
+          Some(need) => {
+            self.inbuf_need = need;
+            if offset == data.len() {
+              break;
+            }
+          }
+          None => {
+            if self.inbuf.len() >= ENCODER_INBUF_MAX {
+              return Err(Error::Qpack("encoder instruction too large"));
+            }
+            if offset == data.len() {
+              break;
+            }
+            self.inbuf.push(data[offset]);
+            offset += 1;
+          }
         }
       }
     }
@@ -152,11 +166,18 @@ impl Decoder {
         self.apply(instr)?;
       }
       let tail = &rest[consumed..];
-      if tail.len() > ENCODER_INBUF_MAX {
-        return Err(Error::Qpack("encoder instruction too large"));
-      }
       if !tail.is_empty() {
+        let need = match probe_encoder_need(tail)? {
+          Some(need) => need,
+          None => {
+            if tail.len() >= ENCODER_INBUF_MAX {
+              return Err(Error::Qpack("encoder instruction too large"));
+            }
+            0
+          }
+        };
         self.inbuf.extend_from_slice(tail);
+        self.inbuf_need = need;
       }
     }
     // Report every insert as soon as it is applied, so the peer's Known
@@ -461,6 +482,91 @@ fn decode_insert_count(encoded: u64, total: u64, max_cap: usize) -> Result<u64> 
     return Err(Error::Qpack("required insert count wrapped to zero"));
   }
   Ok(ric)
+}
+
+/// Computes the total byte length needed to complete the buffered encoder
+/// instruction from its length headers alone, returning `None` while a varint
+/// length prefix is still incomplete.
+fn probe_encoder_need(buf: &[u8]) -> Result<Option<usize>> {
+  let mut rd = Reader::new(buf);
+  let Ok(first) = rd.u8() else {
+    return Ok(None);
+  };
+  let need = if first & 0x80 != 0 {
+    match int::read(&mut rd, first, 6) {
+      Ok(_) => {}
+      Err(Error::Quic(QuicError::Short)) => return Ok(None),
+      Err(err) => return Err(err),
+    }
+    probe_next_string_need(&mut rd, 7)?
+  } else if first & 0x40 != 0 {
+    let Some(name_end) = probe_string_need(&mut rd, first, 5)? else {
+      return Ok(None);
+    };
+    if name_end > ENCODER_INBUF_MAX {
+      return Err(Error::Qpack("encoder instruction too large"));
+    }
+    let Some(tail) = buf.get(name_end..) else {
+      // Wait for the entire name body plus at least the first byte of value.
+      return name_end
+        .checked_add(1)
+        .filter(|&n| n <= ENCODER_INBUF_MAX)
+        .map(Some)
+        .ok_or(Error::Qpack("encoder instruction too large"));
+    };
+    if tail.is_empty() {
+      return name_end
+        .checked_add(1)
+        .filter(|&n| n <= ENCODER_INBUF_MAX)
+        .map(Some)
+        .ok_or(Error::Qpack("encoder instruction too large"));
+    }
+    let mut vrd = Reader::new(tail);
+    let Some(vneed) = probe_next_string_need(&mut vrd, 7)? else {
+      return Ok(None);
+    };
+    name_end
+      .checked_add(vneed)
+      .ok_or(Error::Qpack("encoder instruction too large"))
+      .map(Some)?
+  } else {
+    match int::read(&mut rd, first, 5) {
+      Ok(_) => Some(rd.pos()),
+      Err(Error::Quic(QuicError::Short)) => None,
+      Err(err) => return Err(err),
+    }
+  };
+  if let Some(n) = need
+    && n > ENCODER_INBUF_MAX
+  {
+    return Err(Error::Qpack("encoder instruction too large"));
+  }
+  Ok(need)
+}
+
+/// Probes the byte offset after a prefixed string including its leading byte.
+fn probe_next_string_need(rd: &mut Reader<'_>, prefix: u8) -> Result<Option<usize>> {
+  let Ok(first) = rd.u8() else {
+    return Ok(None);
+  };
+  probe_string_need(rd, first, prefix)
+}
+
+/// Probes the byte offset after a prefixed string whose `first` byte was read.
+fn probe_string_need(rd: &mut Reader<'_>, first: u8, prefix: u8) -> Result<Option<usize>> {
+  let len = match int::read(rd, first, prefix) {
+    Ok(len) => len,
+    Err(Error::Quic(QuicError::Short)) => return Ok(None),
+    Err(err) => return Err(err),
+  };
+  let len = usize::try_from(len).map_err(|_| Error::Qpack("string too long"))?;
+  if len > str::MAX_STRING_LEN {
+    return Err(Error::Qpack("string too long"));
+  }
+  rd.pos()
+    .checked_add(len)
+    .ok_or(Error::Qpack("encoder instruction too large"))
+    .map(Some)
 }
 
 /// Parses one encoder-stream instruction.
