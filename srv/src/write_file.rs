@@ -28,6 +28,7 @@ use std::{
   rc::Rc,
 };
 
+use hio_exec::try_spawn_blocking;
 #[cfg(unix)]
 use hio_fs::send_file_exact;
 use hio_tcp::TcpStream;
@@ -395,20 +396,35 @@ pub(crate) enum FilePumpErr<E> {
   Stopped,
 }
 
+/// Result returned by a [`pump_file_chunks`] chunk consumer.
+///
+/// Returning `Ok(Some(buf))` or `Err((err, Some(buf)))` hands the unconsumed
+/// scratch buffer back to the caller so it returns to `FILE_SCRATCH_POOL`
+/// instead of being dropped on error paths. Consumers that transfer ownership
+/// of `buf` (such as HTTP/2 zero-copy `LocalBuf::from_vec`) return `Ok(None)`
+/// or `Err((err, None))`.
+pub(crate) type ChunkWriteResult<E> = StdResult<Option<Vec<u8>>, (E, Option<Vec<u8>>)>;
+
 /// Returns a thread-local scratch buffer to its bounded cache on drop.
 struct ScratchBufGuard(Vec<u8>);
 
 impl ScratchBufGuard {
   fn acquire(cap: usize) -> Self {
+    let mut guard = Self(Vec::new());
+    guard.ensure(cap);
+    guard
+  }
+
+  fn ensure(&mut self, cap: usize) {
     let want = cap.min(FILE_CHUNK_SIZE);
-    let mut buf = Vec::new();
-    if let Some(cached) = FILE_SCRATCH_POOL.with(|pool| pool.borrow_mut().pop()) {
-      buf = cached;
+    if self.0.capacity() == 0
+      && let Some(cached) = FILE_SCRATCH_POOL.with(|pool| pool.borrow_mut().pop())
+    {
+      self.0 = cached;
     }
-    if buf.len() < want {
-      buf.resize(want, 0);
+    if self.0.len() < want {
+      self.0.resize(want, 0);
     }
-    Self(buf)
   }
 }
 
@@ -428,7 +444,7 @@ impl Drop for ScratchBufGuard {
 
 /// Reads up to `dst.len()` bytes from `file` at positional `offset` without
 /// moving the descriptor cursor.
-fn read_file_into(file: &File, offset: u64, dst: &mut [u8]) -> Result<usize> {
+fn read_file_into(file: &File, offset: u64, dst: &mut [u8]) -> IoResult<usize> {
   if dst.is_empty() {
     return Ok(0);
   }
@@ -443,16 +459,17 @@ fn read_file_into(file: &File, offset: u64, dst: &mut [u8]) -> Result<usize> {
         .and_then(|_| handle.read(dst))
     };
     match res {
-      Ok(0) => return Err(SrvError::Io(IoError::new(ErrorKind::UnexpectedEof))),
+      Ok(0) => return Err(IoError::new(ErrorKind::UnexpectedEof)),
       Ok(n) => return Ok(n),
       Err(err) if err.kind() == StdErrorKind::Interrupted => continue,
-      Err(err) => return Err(SrvError::Io(IoError::from(err))),
+      Err(err) => return Err(IoError::from(err)),
     }
   }
 }
 
 /// Streams `[offset, offset + len)` from `file` through `write_chunk` while
-/// reusing a single bounded scratch buffer across every chunk.
+/// offloading blocking positional reads to [`try_spawn_blocking`] and reusing
+/// a bounded scratch buffer across every chunk.
 pub(crate) async fn pump_file_chunks<E, S, F>(
   file: &File,
   offset: u64,
@@ -462,11 +479,14 @@ pub(crate) async fn pump_file_chunks<E, S, F>(
 ) -> StdResult<(), FilePumpErr<E>>
 where
   S: FnMut() -> bool,
-  F: AsyncFnMut(Vec<u8>, usize, bool) -> StdResult<Vec<u8>, E>,
+  F: AsyncFnMut(Vec<u8>, usize, bool) -> ChunkWriteResult<E>,
 {
   if len == 0 {
     return Ok(());
   }
+  let mut bg_file = file
+    .try_clone()
+    .map_err(|err| FilePumpErr::Read(SrvError::Io(IoError::from(err))))?;
   let mut guard = ScratchBufGuard::acquire(len.min(FILE_CHUNK_SIZE as u64) as usize);
   let mut sent = 0u64;
   while sent < len {
@@ -474,14 +494,36 @@ where
       return Err(FilePumpErr::Stopped);
     }
     let want = (len - sent).min(FILE_CHUNK_SIZE as u64) as usize;
-    let read_len =
-      read_file_into(file, offset + sent, &mut guard.0[..want]).map_err(FilePumpErr::Read)?;
+    guard.ensure(want);
+    let mut buf = mem::take(&mut guard.0);
+    let read_offset = offset + sent;
+    let handle = try_spawn_blocking(move || {
+      let res = read_file_into(&bg_file, read_offset, &mut buf[..want]);
+      (res, bg_file, buf)
+    })
+    .map_err(|err| FilePumpErr::Read(SrvError::Io(IoError::from(err))))?;
+    let (read_res, returned_file, returned_buf) = handle
+      .await
+      .map_err(|err| FilePumpErr::Read(SrvError::Io(IoError::from(err))))?;
+    bg_file = returned_file;
+    guard.0 = returned_buf;
+    if should_stop() {
+      return Err(FilePumpErr::Stopped);
+    }
+    let read_len = read_res.map_err(|err| FilePumpErr::Read(SrvError::Io(err)))?;
     let n = read_len as u64;
     let is_last = sent + n == len;
     let buf = mem::take(&mut guard.0);
-    guard.0 = write_chunk(buf, read_len, is_last)
-      .await
-      .map_err(FilePumpErr::Write)?;
+    match write_chunk(buf, read_len, is_last).await {
+      Ok(Some(returned)) => guard.0 = returned,
+      Ok(None) => {}
+      Err((err, returned)) => {
+        if let Some(returned) = returned {
+          guard.0 = returned;
+        }
+        return Err(FilePumpErr::Write(err));
+      }
+    }
     sent += n;
   }
   Ok(())

@@ -26,13 +26,16 @@ use hio_h2::{
   frame::{CODE_CANCEL, CODE_REFUSED, PREFACE},
   hpack::{HpackDecoder, HpackEncoder},
 };
-#[cfg(feature = "tls")]
 use hio_http_base::vocab::StatusCode;
 use hio_mock::MockDriver;
 use hio_net::NetCore;
-use hio_req::{AlpnPolicy, Client, ClientBuilder, H2Conn, H2Stream, HeaderRef, ReqError};
+#[cfg(feature = "tls")]
+use hio_req::{AlpnPolicy, Client, ClientBuilder};
+use hio_req::{H2Conn, H2Stream, HeaderRef, ReqError};
 use hio_signal::ShutdownFlag;
-use hio_srv::{Ctx, Response, Router, Server, SrvCfg, StreamBody, Version};
+#[cfg(feature = "tls")]
+use hio_srv::{Ctx, Version};
+use hio_srv::{Response, Router, Server, SrvCfg, StreamBody};
 use hio_tcp::{OwnedReadHalf, OwnedWriteHalf, TcpListener, TcpStream};
 #[cfg(feature = "tls")]
 use hio_tls::TlsAcceptor;

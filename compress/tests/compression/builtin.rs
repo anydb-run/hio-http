@@ -263,8 +263,20 @@ fn truncated_input_is_corrupt() {
     let mut dec = codec.decoder(DecodeLimit::new()).unwrap();
     let mut out = Vec::new();
     let pushed = dec.push(&coded, &mut out);
-    if pushed == Ok(DecodeStep::NeedInput) {
-      assert!(dec.finish(&mut out).is_err(), "coding {encoding}");
+    // Every outcome is covered: a codec either rejects the cut bytes at once,
+    // asks for more input that `finish` must then reject, or reports a
+    // completion that a truncated stream can never reach.
+    match &pushed {
+      Err(_) => {}
+      Ok(DecodeStep::NeedInput) => assert!(
+        dec.finish(&mut out).is_err(),
+        "coding {encoding}: a truncated stream finished cleanly"
+      ),
+      Ok(DecodeStep::Done) => assert_eq!(
+        pushed,
+        Ok(DecodeStep::NeedInput),
+        "coding {encoding}: a truncated stream must not report completion"
+      ),
     }
   }
 }

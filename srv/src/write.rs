@@ -2,7 +2,7 @@
 
 use core::future::pending;
 
-use hio_buf::{IoBufExt, IoPair, LocalBuf, LocalBufMut, WriteRentExt};
+use hio_buf::{IoPair, LocalBuf, LocalBufMut, Slice, WriteRentExt};
 use hio_exec::{Either, select};
 use hio_http_base::grammar::{has_bad_field_ctl, is_hop_field, is_token};
 use hio_sync::mpsc::Receiver;
@@ -142,13 +142,21 @@ pub(crate) async fn write_response<S: FileWriteIo>(
         len,
         || false,
         async |buf: Vec<u8>, n: usize, _is_last: bool| {
-          let Ok(slice) = buf.try_slice(0..n) else {
-            return Err(SrvError::Io(IoError::new(ErrorKind::InvalidInput)));
+          let slice = match Slice::new_keep(buf, 0, n) {
+            Ok(slice) => slice,
+            Err((_, buf)) => {
+              return Err((
+                SrvError::Io(IoError::new(ErrorKind::InvalidInput)),
+                Some(buf),
+              ));
+            }
           };
           let (res, slice) = io.write_all(slice).await;
           let buf = slice.into_inner();
-          res.map_err(SrvError::Io)?;
-          Ok(buf)
+          match res {
+            Ok(_) => Ok(Some(buf)),
+            Err(err) => Err((SrvError::Io(err), Some(buf))),
+          }
         },
       )
       .await

@@ -10,7 +10,7 @@ use std::{
 
 use common::{Rig, Runtime, SERVER_NAME};
 use hio_buf::LocalBuf;
-use hio_exec::{join, sleep, spawn_local, timeout};
+use hio_exec::{join, sleep, spawn_local, timeout, yield_now};
 use hio_h3::{
   CANCEL_PUSH, DATA, Error as H3Error, GOAWAY, H3ClientConn, H3ConnCfg, H3ServerConn, HEADERS,
   HeaderField, MAX_PUSH_ID, PUSH_PROMISE, RequestHead, ResponseHead, SETTINGS, code,
@@ -550,6 +550,9 @@ fn goaway_keeps_an_accepted_stream_running() {
   });
 }
 
+/// Longest a test waits for a connection to report its close reason.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
 /// Completes the HTTP/3 layer over a fresh QUIC pair.
 async fn h3_pair(rig: &Rig) -> (H3ServerConn, H3ClientConn) {
   let (server_conn, client_conn) = rig.connect().await;
@@ -580,16 +583,28 @@ async fn expect_connection_error(server: &mut H3ServerConn) -> hio_h3::Error {
     .expect("connection must fail")
 }
 
+/// Waits for the client connection to close and returns its close cause.
+///
+/// The wait yields to the executor instead of sleeping, so the control-stream
+/// task that fails the connection runs on the next turn.
+async fn wait_close_code(client: &H3ClientConn, wait: Duration) -> (bool, u64, String) {
+  let start = Instant::now();
+  loop {
+    if let Some(reason) = client.conn().close_reason() {
+      return reason;
+    }
+    assert!(
+      start.elapsed() < wait,
+      "connection did not close within {wait:?}"
+    );
+    yield_now().await;
+  }
+}
+
 /// Waits for the client connection to close with `want`.
 async fn expect_close_code(client: &H3ClientConn, want: u64) {
-  for _ in 0..200 {
-    if let Some((_, err_code, reason)) = client.conn().close_reason() {
-      assert_eq!(err_code, want, "{reason}");
-      return;
-    }
-    sleep(Duration::from_millis(10)).await;
-  }
-  panic!("connection did not close");
+  let (_, err_code, reason) = wait_close_code(client, CLOSE_WAIT).await;
+  assert_eq!(err_code, want, "{reason}");
 }
 
 /// Appends one QUIC variable-length integer.
@@ -1268,16 +1283,9 @@ fn client_rejects_an_unaligned_goaway_identifier() {
     let client = H3ClientConn::connect(client_conn, H3ConnCfg::default())
       .await
       .expect("client h3");
-    for _ in 0..200 {
-      if client.conn().close_reason().is_some() {
-        break;
-      }
-      sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-      client.conn().close_reason().is_some(),
-      "a GOAWAY identifier not aligned to a client stream must fail the client"
-    );
+    // A GOAWAY identifier that is not a multiple of four is an H3_ID_ERROR
+    // close, not an ordinary shutdown, so the exact code is asserted.
+    expect_close_code(&client, code::H3_ID_ERROR).await;
 
     rig.client_flag.set();
     rig.server_flag.set();
@@ -1301,17 +1309,7 @@ fn client_rejects_a_server_push_stream() {
     // No MAX_PUSH_ID was sent, so any push stream is an H3_ID_ERROR.
     let push = server_conn.open_uni().await.expect("push stream");
     push.send(&[1]).await.expect("push type");
-    for _ in 0..200 {
-      if client.conn().close_reason().is_some() {
-        break;
-      }
-      sleep(Duration::from_millis(10)).await;
-    }
-    let (_, err_code, reason) = client
-      .conn()
-      .close_reason()
-      .expect("a server push stream must fail the client");
-    assert_eq!(err_code, code::H3_ID_ERROR, "{reason}");
+    expect_close_code(&client, code::H3_ID_ERROR).await;
 
     rig.client_flag.set();
     rig.server_flag.set();
@@ -1417,17 +1415,7 @@ fn client_rejects_cancel_push_without_a_promise() {
     let client = H3ClientConn::connect(client_conn, H3ConnCfg::default())
       .await
       .expect("client h3");
-    for _ in 0..200 {
-      if client.conn().close_reason().is_some() {
-        break;
-      }
-      sleep(Duration::from_millis(10)).await;
-    }
-    let (_, err_code, reason) = client
-      .conn()
-      .close_reason()
-      .expect("a CANCEL_PUSH without a promise must fail the client");
-    assert_eq!(err_code, code::H3_ID_ERROR, "{reason}");
+    expect_close_code(&client, code::H3_ID_ERROR).await;
 
     rig.client_flag.set();
     rig.server_flag.set();

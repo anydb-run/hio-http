@@ -171,14 +171,28 @@ async fn write_file(shared: &Rc<Shared>, slot: &Rc<StreamSlot>, spec: FileSpec<'
     offset,
     len,
     || slot.extra.aborted.get(),
-    async |buf: Vec<u8>, n: usize, is_last: bool| {
-      if matches!(
-        send_body(&**shared, slot, &buf[..n], 0, is_last, DATA_FAIR_CNT).await,
-        Ok(SendEnd::Done)
-      ) {
-        Ok(buf)
+    async |mut buf: Vec<u8>, n: usize, is_last: bool| {
+      if n <= LocalBuf::INLINE_CAP {
+        let payload = LocalBuf::copy_from_slice(&buf[..n]);
+        if matches!(
+          send_body(&**shared, slot, &payload, 0, is_last, DATA_FAIR_CNT).await,
+          Ok(SendEnd::Done)
+        ) {
+          Ok(Some(buf))
+        } else {
+          Err(((), Some(buf)))
+        }
       } else {
-        Err(())
+        buf.truncate(n);
+        let payload = LocalBuf::from_vec(buf);
+        if matches!(
+          send_body(&**shared, slot, &payload, 0, is_last, DATA_FAIR_CNT).await,
+          Ok(SendEnd::Done)
+        ) {
+          Ok(None)
+        } else {
+          Err(((), None))
+        }
       }
     },
   )

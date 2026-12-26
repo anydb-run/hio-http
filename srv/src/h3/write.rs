@@ -72,9 +72,9 @@ pub(crate) async fn write_response(
         || false,
         async |buf: Vec<u8>, n: usize, is_last: bool| {
           if writer.write_chunk(&buf[..n], is_last).await.is_ok() {
-            Ok(buf)
+            Ok(Some(buf))
           } else {
-            Err(())
+            Err(((), Some(buf)))
           }
         },
       )
