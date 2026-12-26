@@ -188,7 +188,7 @@ fn apply_stack<C: CodecStack>(
   // the coded form turns out not to shrink. An empty body or one below the
   // threshold is plain for every client, so it stays out of negotiation.
   let negotiated = match &body {
-    Body::Empty => false,
+    Body::Empty | Body::File { .. } => false,
     Body::Buf(buf) => buf.len() >= cfg.min_len,
     Body::Stream(_) => true,
   };
@@ -204,7 +204,7 @@ fn apply_stack<C: CodecStack>(
     return resp.no_compress();
   }
   match body {
-    Body::Empty => resp,
+    Body::Empty | Body::File { .. } => resp,
     Body::Buf(buf) => match encode_buf(buf, stack, cfg.min_len) {
       Ok(compressed) => {
         mark_encoded(resp.header_li_mut(), encoding);

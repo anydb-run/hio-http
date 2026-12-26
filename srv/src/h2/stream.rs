@@ -1,6 +1,6 @@
 //! Response writing: buffered, streaming and deferred heads over one stream.
 
-use std::rc::Rc;
+use std::{fs::File, rc::Rc};
 
 use hio_buf::LocalBuf;
 use hio_exec::{Either, select};
@@ -22,6 +22,7 @@ use crate::{
   error::SrvError,
   http::{HeaderLi, RespCompress, StatusCode, clamp_status},
   response::{Body, Response},
+  write_file::{FILE_CHUNK_SIZE, read_file_chunk},
 };
 
 /// `DATA` frames one stream queues before yielding the write path.
@@ -74,6 +75,21 @@ pub(super) async fn write_response(
       )
       .await;
     }
+    Body::File { file, offset, len } => {
+      write_file(
+        shared,
+        slot,
+        FileSpec {
+          status,
+          header_li,
+          file: &file,
+          offset,
+          len,
+          is_head,
+        },
+      )
+      .await;
+    }
     Body::Stream(body) => {
       streaming(
         shared,
@@ -118,6 +134,54 @@ async fn buffered(
   }
   if !end && let Some(payload) = payload {
     send_data(shared, slot, payload, true).await;
+  }
+}
+
+/// Range and framing inputs for an HTTP/2 file response.
+struct FileSpec<'a> {
+  status: StatusCode,
+  header_li: HeaderLi,
+  file: &'a File,
+  offset: u64,
+  len: u64,
+  is_head: bool,
+}
+
+/// Writes a file-backed body over one HTTP/2 stream in bounded chunks.
+async fn write_file(shared: &Rc<Shared>, slot: &Rc<StreamSlot>, spec: FileSpec<'_>) {
+  let FileSpec {
+    status,
+    header_li,
+    file,
+    offset,
+    len,
+    is_head,
+  } = spec;
+  if offset.checked_add(len).is_none() {
+    reset_aborted_stream(shared, slot);
+    return;
+  }
+  let bodyless = is_head || status.is_bodyless();
+  let end = bodyless || len == 0;
+  if !queue_head(shared, slot, status, &header_li, Some(len), end) || end {
+    return;
+  }
+  let mut sent = 0u64;
+  while sent < len {
+    if slot.extra.aborted.get() {
+      return;
+    }
+    let want = (len - sent).min(FILE_CHUNK_SIZE as u64) as usize;
+    let Ok(chunk) = read_file_chunk(file, offset + sent, want) else {
+      reset_aborted_stream(shared, slot);
+      return;
+    };
+    let n = chunk.len() as u64;
+    let is_last = sent + n == len;
+    if !send_data(shared, slot, chunk, is_last).await {
+      return;
+    }
+    sent += n;
   }
 }
 

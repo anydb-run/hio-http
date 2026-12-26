@@ -19,6 +19,7 @@ use crate::{
   body::{DeferredHead, StreamBody, StreamDoneGuard, StreamOutcome, buffer_until_release},
   http::{HeaderLi, RespCompress, StatusCode, clamp_status, keep_response_field},
   response::{Body, Response},
+  write_file::{FILE_CHUNK_SIZE, read_file_chunk},
 };
 
 /// Writes one response, dropping the body receiver when the peer stops it.
@@ -51,6 +52,32 @@ pub(crate) async fn write_response(
         let _ = writer.write_head(head, true).await;
       } else if writer.write_head(head, false).await.is_ok() {
         let _ = writer.write_chunk(&buf, true).await;
+      }
+    }
+    Body::File { file, offset, len } => {
+      if offset.checked_add(len).is_none() {
+        let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
+        return;
+      }
+      let bodyless = is_head || status.is_bodyless();
+      let end = bodyless || len == 0;
+      let head = build_head(status, &header_li, Some(len));
+      if writer.write_head(head, end).await.is_err() || end {
+        return;
+      }
+      let mut sent = 0u64;
+      while sent < len {
+        let want = (len - sent).min(FILE_CHUNK_SIZE as u64) as usize;
+        let Ok(chunk) = read_file_chunk(&file, offset + sent, want) else {
+          let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
+          return;
+        };
+        let n = chunk.len() as u64;
+        let is_last = sent + n == len;
+        if writer.write_chunk(&chunk, is_last).await.is_err() {
+          return;
+        }
+        sent += n;
       }
     }
     Body::Stream(body) => {

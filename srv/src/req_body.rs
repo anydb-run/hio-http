@@ -1,16 +1,20 @@
 //! Bounded streaming request body reader for HTTP/1.1, HTTP/2 and HTTP/3.
 
-#[cfg(feature = "h2")]
-use core::cell::Cell;
-use core::{cell::RefCell, mem, result::Result as StdResult};
+use core::{
+  cell::{Cell, RefCell},
+  mem,
+  result::Result as StdResult,
+};
 #[cfg(feature = "h2")]
 use std::collections::VecDeque;
 use std::rc::Rc;
 
 use hio_buf::{LocalBuf, LocalBufMut};
-#[cfg(feature = "h2")]
-use hio_sync::Notify;
-use hio_sync::mpsc::{self, Receiver, Sender};
+use hio_sync::{
+  Notify,
+  mpsc::{self, Receiver, Sender},
+};
+use hio_trait::{ErrorKind, IoError};
 
 use crate::error::{Result, SrvError};
 #[cfg(feature = "h2")]
@@ -21,6 +25,84 @@ pub(crate) const REQ_STREAM_CAP: usize = 4;
 
 /// Largest chunk emitted per read step so peak in-flight memory stays O(1).
 pub(crate) const REQ_STREAM_CHUNK_MAX: usize = 64 * 1024;
+
+/// Lifecycle state of a deferred HTTP/1.1 `100 Continue` response.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpectState {
+  /// Waiting for the handler to request `100 Continue` or exit early.
+  Idle,
+  /// Handler requested `100 Continue`; the body pump will write and flush it.
+  Pending,
+  /// `100 Continue` reached the wire and body reading may proceed.
+  Sent,
+  /// Writing `100 Continue` failed or the body pump terminated before sending it.
+  Failed,
+}
+
+/// Coordinates on-demand `100 Continue` emission between `Ctx`/`ReqBody` and
+/// the HTTP/1.1 body pump task without allocating when `Expect` is absent.
+pub(crate) struct ExpectGate {
+  state: Cell<ExpectState>,
+  req_notify: Notify,
+  done_notify: Notify,
+}
+
+impl ExpectGate {
+  /// Creates a new gate in the idle state.
+  pub(crate) fn new() -> Rc<Self> {
+    Rc::new(Self {
+      state: Cell::new(ExpectState::Idle),
+      req_notify: Notify::new(),
+      done_notify: Notify::new(),
+    })
+  }
+
+  /// Waits until a handler requests `100 Continue`, returning `false` if already
+  /// settled.
+  pub(crate) async fn wait_request(&self) -> bool {
+    loop {
+      match self.state.get() {
+        ExpectState::Idle => self.req_notify.notified().await,
+        ExpectState::Pending => return true,
+        ExpectState::Sent | ExpectState::Failed => return false,
+      }
+    }
+  }
+
+  /// Records that `100 Continue` was flushed and wakes any waiting callers.
+  pub(crate) fn mark_sent(&self) {
+    self.state.set(ExpectState::Sent);
+    self.done_notify.notify_waiter_li();
+  }
+
+  /// Records failure or premature pump exit and wakes any waiting callers.
+  pub(crate) fn mark_failed(&self) {
+    if self.state.get() != ExpectState::Sent {
+      self.state.set(ExpectState::Failed);
+      self.done_notify.notify_waiter_li();
+    }
+  }
+
+  /// Triggers `100 Continue` if still idle and waits until it settles.
+  pub(crate) async fn release(&self) -> Result<()> {
+    loop {
+      match self.state.get() {
+        ExpectState::Sent => return Ok(()),
+        ExpectState::Failed => {
+          return Err(SrvError::Io(IoError::new(ErrorKind::ConnectionAborted)));
+        }
+        ExpectState::Idle => {
+          self.state.set(ExpectState::Pending);
+          self.req_notify.notify_one();
+          self.done_notify.notified().await;
+        }
+        ExpectState::Pending => {
+          self.done_notify.notified().await;
+        }
+      }
+    }
+  }
+}
 
 /// Shared terminal error slot bridging async body timeouts when the chunk channel is full.
 type ErrSlot = Rc<RefCell<Option<SrvError>>>;
@@ -155,6 +237,7 @@ pub struct ReqBody {
   len_hint: Option<u64>,
   bytes_read: u64,
   done: bool,
+  expect: Option<Rc<ExpectGate>>,
 }
 
 impl ReqBody {
@@ -166,6 +249,7 @@ impl ReqBody {
       len_hint: Some(0),
       bytes_read: 0,
       done: true,
+      expect: None,
     }
   }
 
@@ -181,6 +265,7 @@ impl ReqBody {
       len_hint: Some(len),
       bytes_read: 0,
       done: false,
+      expect: None,
     }
   }
 
@@ -198,6 +283,7 @@ impl ReqBody {
         len_hint,
         bytes_read: 0,
         done: false,
+        expect: None,
       },
     )
   }
@@ -210,7 +296,15 @@ impl ReqBody {
       len_hint,
       bytes_read: 0,
       done: false,
+      expect: None,
     }
+  }
+
+  /// Attaches an on-demand `100 Continue` gate released on the first pull.
+  #[inline]
+  pub(crate) fn with_expect(mut self, expect: Option<Rc<ExpectGate>>) -> Self {
+    self.expect = expect;
+    self
   }
 
   /// Declared `Content-Length`, when provided by the request headers.
@@ -235,6 +329,12 @@ impl ReqBody {
   pub async fn next_chunk(&mut self) -> Result<Option<LocalBuf>> {
     if self.done {
       return Ok(None);
+    }
+    if let Some(gate) = self.expect.take()
+      && let Err(err) = gate.release().await
+    {
+      self.done = true;
+      return Err(err);
     }
     loop {
       let next = match &mut self.src {

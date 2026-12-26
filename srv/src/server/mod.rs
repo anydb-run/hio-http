@@ -18,7 +18,7 @@ use hio_sync::{Gate, GateGuardOwned, Notify};
 use hio_tcp::TcpListener;
 #[cfg(feature = "tls")]
 use hio_tls::TlsAcceptor;
-use hio_trait::{AsKtlsFd, IoResult, SignalDriver, TcpDriver};
+use hio_trait::{AsKtlsFd, FsExtDriver, IoResult, SendFileDriver, SignalDriver, TcpDriver};
 
 use self::conn::serve_one;
 #[cfg(feature = "compress")]
@@ -29,6 +29,7 @@ use crate::{
   layer::Service,
   response::{Response, alt_svc_value},
   router::Router,
+  write_file::{SendFileHook, send_file_via_driver},
 };
 
 /// Default ceiling of one request body.
@@ -254,7 +255,7 @@ impl<S, C: Service<S>> App<S, C> {
 }
 
 /// State shared by every connection task on one core.
-struct ConnEnv<S, C> {
+struct ConnEnv<S, C, D: TcpDriver> {
   /// Router owned by the whole server.
   router: Rc<App<S, C>>,
   /// Server tuning.
@@ -265,6 +266,8 @@ struct ConnEnv<S, C> {
   notify: Rc<Notify>,
   /// Value advertised in `Alt-Svc`, when the server owns an HTTP/3 listener.
   alt_svc: Option<&'static str>,
+  /// Optional zero-copy sendfile hook for plaintext TCP file responses.
+  send_file: Option<SendFileHook<D>>,
 }
 
 /// HTTP/1.1 server bound to one listener.
@@ -285,6 +288,8 @@ pub struct Server<D: TcpDriver> {
   pub(crate) tls: Option<TlsAcceptor>,
   /// Value advertised in `Alt-Svc`.
   pub(crate) alt_svc: Option<&'static str>,
+  /// Optional zero-copy sendfile hook for plaintext TCP file responses.
+  pub(crate) send_file: Option<SendFileHook<D>>,
 }
 
 impl<D: TcpDriver> Server<D> {
@@ -298,6 +303,7 @@ impl<D: TcpDriver> Server<D> {
       #[cfg(feature = "tls")]
       tls: None,
       alt_svc: None,
+      send_file: None,
     }
   }
 
@@ -341,6 +347,22 @@ impl<D: TcpDriver> Server<D> {
   #[inline]
   pub fn with_tls(mut self, acceptor: TlsAcceptor) -> Self {
     self.tls = Some(acceptor);
+    self
+  }
+
+  /// Enables kernel zero-copy [`hio_fs::send_file_exact`] transfers for
+  /// [`crate::Body::File`] responses over plaintext HTTP/1.x TCP connections.
+  ///
+  /// TLS, HTTP/2, HTTP/3, and backends without Unix descriptor adoption keep
+  /// using bounded `64 KiB` positional reads transparently.
+  #[inline]
+  pub fn with_send_file(mut self) -> Self
+  where
+    D: SendFileDriver + FsExtDriver,
+    D::RawHandle: 'static,
+  {
+    self.send_file =
+      Some(|tcp, file, offset, len| Box::pin(send_file_via_driver::<D>(tcp, file, offset, len)));
     self
   }
 
@@ -406,6 +428,7 @@ impl<D: TcpDriver> Server<D> {
     let gate = Rc::new(Gate::new());
     let flag = self.shutdown;
     let alt_svc = self.alt_svc;
+    let send_file = self.send_file;
     #[cfg(feature = "tls")]
     let tls = self.tls;
     let driver = listener.net_core().driver_rc().clone();
@@ -446,6 +469,7 @@ impl<D: TcpDriver> Server<D> {
             flag: flag.clone(),
             notify: Rc::clone(&notify),
             alt_svc,
+            send_file,
           };
           #[cfg(feature = "tls")]
           let tls = tls.clone();

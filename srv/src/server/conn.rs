@@ -26,9 +26,10 @@ use crate::{
   h1::{BodyMode, H1Cfg, H1Conn, RequestHead},
   http::{RespCompress, StatusCode, Version},
   layer::Service,
-  req_body::{REQ_STREAM_CAP, REQ_STREAM_CHUNK_MAX, ReqBody, ReqBodyTx},
+  req_body::{ExpectGate, REQ_STREAM_CAP, REQ_STREAM_CHUNK_MAX, ReqBody, ReqBodyTx},
   server::{CONN_TARGET, ConnEnv, dur_to_ns, wait_shutdown},
   write::{RespMeta, write_response},
+  write_file::{FileWriteIo, PlainTcpIo},
 };
 
 /// Runs one accepted connection, optionally through a TLS handshake.
@@ -36,7 +37,7 @@ use crate::{
 pub(super) async fn serve_one<D, S, C>(
   stream: TcpStream<D>,
   peer: SocketAddr,
-  env: ConnEnv<S, C>,
+  env: ConnEnv<S, C, D>,
   tls: Option<TlsAcceptor>,
 ) -> Result<()>
 where
@@ -100,7 +101,7 @@ where
 pub(super) async fn serve_one<D, S, C>(
   stream: TcpStream<D>,
   peer: SocketAddr,
-  env: ConnEnv<S, C>,
+  env: ConnEnv<S, C, D>,
 ) -> Result<()>
 where
   D: TcpDriver,
@@ -115,7 +116,7 @@ where
 pub(super) async fn serve_one<D, S, C>(
   stream: TcpStream<D>,
   peer: SocketAddr,
-  env: ConnEnv<S, C>,
+  env: ConnEnv<S, C, D>,
 ) -> Result<()>
 where
   D: TcpDriver,
@@ -129,7 +130,7 @@ where
 async fn serve_plain<D, S, C>(
   mut stream: TcpStream<D>,
   peer: SocketAddr,
-  env: ConnEnv<S, C>,
+  env: ConnEnv<S, C, D>,
 ) -> Result<()>
 where
   D: TcpDriver,
@@ -165,7 +166,15 @@ where
       )
       .await
     }
-    Probe::H1(prefix) => handle_conn(PrefixedIo::new(stream, prefix), peer, env).await,
+    Probe::H1(prefix) => {
+      let send_file = env.send_file;
+      handle_conn(
+        PlainTcpIo::new(PrefixedIo::new(stream, prefix), send_file),
+        peer,
+        env,
+      )
+      .await
+    }
     Probe::Eof => Ok(()),
   }
 }
@@ -175,13 +184,14 @@ where
 async fn serve_plain<D, S, C>(
   stream: TcpStream<D>,
   peer: SocketAddr,
-  env: ConnEnv<S, C>,
+  env: ConnEnv<S, C, D>,
 ) -> Result<()>
 where
   D: TcpDriver,
   C: Service<S>,
 {
-  handle_conn(stream, peer, env).await
+  let send_file = env.send_file;
+  handle_conn(PlainTcpIo::new(stream, send_file), peer, env).await
 }
 
 /// Builds the HTTP/2 tuning from the server configuration.
@@ -203,10 +213,11 @@ fn h2cfg(cfg: &SrvCfg) -> H2Cfg {
 }
 
 /// Serves every request of one connection.
-async fn handle_conn<I, S, C>(io: I, peer: SocketAddr, env: ConnEnv<S, C>) -> Result<()>
+async fn handle_conn<I, S, C, D>(io: I, peer: SocketAddr, env: ConnEnv<S, C, D>) -> Result<()>
 where
-  I: AsyncReadRent + AsyncWriteRentVec,
+  I: AsyncReadRent + FileWriteIo,
   C: Service<S>,
+  D: TcpDriver,
 {
   let h1 = H1Cfg::new()
     .with_max_head_len(env.cfg.max_head_len)
@@ -231,11 +242,12 @@ where
       respond_error(conn.io_mut(), StatusCode::SERVICE_UNAVAILABLE, version).await;
       return Ok(());
     };
-    if !apply_expect(conn.io_mut(), &head, version, env.cfg.max_body_len).await? {
+    let expect = check_expect(conn.io_mut(), &head, version, env.cfg.max_body_len).await?;
+    if expect == ExpectMode::Rejected {
       return Ok(());
     }
     let is_head = head.method().is_head();
-    let req_keep = head.keep_alive();
+    let req_keep = head.keep_alive() && expect != ExpectMode::EmptyBodyContinue;
     #[cfg(feature = "compress")]
     let compress = RespCompress::for_head(&head, env.cfg.compress);
     #[cfg(not(feature = "compress"))]
@@ -265,13 +277,16 @@ where
           BodyMode::Length(n) => Some(n),
           _ => None,
         };
+        let expect_gate = (expect == ExpectMode::DelayContinue).then(ExpectGate::new);
         let (tx, req_body) = ReqBody::channel(REQ_STREAM_CAP, len_hint);
+        let req_body = req_body.with_expect(expect_gate.clone());
         let ctx = Ctx::with_stream_body(
           PeerAddr::new(peer),
           head,
           req_body,
           Rc::clone(&env.router.state),
-        );
+        )
+        .with_expect_continue(expect_gate.clone());
         let drained = Cell::new(false);
         let mut pump = pin!(pump_h1_req_body(
           &mut conn,
@@ -279,6 +294,7 @@ where
           env.cfg.max_body_len,
           env.cfg.body_timeout,
           &drained,
+          expect_gate,
         ));
         let mut fut = pin!(env.router.call(ctx, env.alt_svc));
         match select(&mut pump, &mut fut).await {
@@ -287,6 +303,12 @@ where
         }
       }
     } else {
+      if expect == ExpectMode::DelayContinue
+        && let Err(err) = send_100_continue(conn.io_mut()).await
+      {
+        debug!(target: CONN_TARGET, "h1 100-continue write failed peer={peer}: {err}");
+        return Ok(());
+      }
       let body = match timeout(env.cfg.body_timeout, conn.read_body(env.cfg.max_body_len))
         .await
         .unwrap_or(Err(SrvError::Timeout))
@@ -351,14 +373,15 @@ where
 /// `honor_shutdown` is false for the first head of an already accepted
 /// connection: the peer owns that request even if the latch was hit between
 /// `accept` and the first read.
-async fn next_head<I, S, C>(
+async fn next_head<I, S, C, D>(
   conn: &mut H1Conn<I>,
-  env: &ConnEnv<S, C>,
+  env: &ConnEnv<S, C, D>,
   honor_shutdown: bool,
   peer: SocketAddr,
 ) -> Result<Option<RequestHead>>
 where
   I: AsyncReadRent + AsyncWriteRentVec,
+  D: TcpDriver,
 {
   let head = if honor_shutdown {
     match select(
@@ -391,16 +414,28 @@ where
   }
 }
 
-/// Applies every `Expect` field and sends `100 Continue` when the client waits
-/// for it.
-///
-/// Returns `false` after an error response was written.
-async fn apply_expect<I: AsyncWriteRent>(
+/// Classification of a request's `Expect` header for HTTP/1.x handling.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpectMode {
+  /// No `Expect: 100-continue` handling applies.
+  None,
+  /// HTTP/1.x request with an empty body carried `Expect: 100-continue`:
+  /// suppress `100 Continue` and disable keep-alive.
+  EmptyBodyContinue,
+  /// HTTP/1.1 non-empty request carried `Expect: 100-continue`: confirm lazily
+  /// on handler body pull or `Ctx::send_continue`.
+  DelayContinue,
+  /// Expectation check failed (`417` or `413` already written).
+  Rejected,
+}
+
+/// Validates every `Expect` field and determines whether `100 Continue` applies.
+async fn check_expect<I: AsyncWriteRent>(
   io: &mut I,
   head: &RequestHead,
   version: Version,
   max_body_len: usize,
-) -> Result<bool> {
+) -> Result<ExpectMode> {
   let mut expect_continue = false;
   for val in head.header_all("expect") {
     for token in val.split(',') {
@@ -409,29 +444,46 @@ async fn apply_expect<I: AsyncWriteRent>(
         expect_continue = true;
       } else {
         respond_error(io, StatusCode::EXPECTATION_FAILED, version).await;
-        return Ok(false);
+        return Ok(ExpectMode::Rejected);
       }
     }
   }
-  if !expect_continue || version != Version::Http11 {
-    return Ok(true);
+  if !expect_continue {
+    return Ok(ExpectMode::None);
+  }
+  if head.body_mode() == BodyMode::Empty {
+    return Ok(ExpectMode::EmptyBodyContinue);
+  }
+  if version != Version::Http11 {
+    return Ok(ExpectMode::None);
   }
   if let BodyMode::Length(len) = head.body_mode()
     && len > max_body_len as u64
   {
     respond_error(io, StatusCode::PAYLOAD_TOO_LARGE, version).await;
-    return Ok(false);
+    return Ok(ExpectMode::Rejected);
   }
-  if head.body_mode() != BodyMode::Empty {
-    let (res, _) = io
-      .write_all(LocalBuf::from_static(b"HTTP/1.1 100 Continue\r\n\r\n"))
-      .await;
-    if res.is_err() {
-      return Ok(false);
+  Ok(ExpectMode::DelayContinue)
+}
+
+/// Writes `HTTP/1.1 100 Continue` and flushes it to the transport.
+async fn send_100_continue<I: AsyncWriteRent>(io: &mut I) -> Result<()> {
+  let (res, _) = io
+    .write_all(LocalBuf::from_static(b"HTTP/1.1 100 Continue\r\n\r\n"))
+    .await;
+  res.map_err(SrvError::Io)?;
+  io.flush().await.map_err(SrvError::Io)
+}
+
+/// Marks a deferred `ExpectGate` as failed if the pump exits before sending `100 Continue`.
+struct ExpectPumpGuard(Option<Rc<ExpectGate>>);
+
+impl Drop for ExpectPumpGuard {
+  fn drop(&mut self) {
+    if let Some(gate) = self.0.take() {
+      gate.mark_failed();
     }
-    io.flush().await.map_err(SrvError::Io)?;
   }
-  Ok(true)
 }
 
 /// Writes a minimal error response and closes the connection.
@@ -457,9 +509,22 @@ async fn pump_h1_req_body<I>(
   max_len: usize,
   body_timeout: Duration,
   drained: &Cell<bool>,
+  expect_gate: Option<Rc<ExpectGate>>,
 ) where
   I: AsyncReadRent + AsyncWriteRentVec,
 {
+  let _expect_guard = ExpectPumpGuard(expect_gate.as_ref().map(Rc::clone));
+  if let Some(gate) = expect_gate {
+    if !gate.wait_request().await {
+      return;
+    }
+    if let Err(err) = send_100_continue(conn.io_mut()).await {
+      gate.mark_failed();
+      tx.fail(err);
+      return;
+    }
+    gate.mark_sent();
+  }
   let deadline = try_now_ns()
     .ok()
     .map(|now| now.saturating_add(dur_to_ns(body_timeout)));

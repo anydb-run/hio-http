@@ -16,6 +16,7 @@ use crate::{
   error::{Result, SrvError},
   http::{HeaderLi, RespCompress, StatusCode, Version, clamp_status, drop_invalid_field},
   response::{Body, Response},
+  write_file::{FILE_CHUNK_SIZE, FileWriteIo, read_file_chunk},
 };
 
 /// Framing decision of one response.
@@ -45,7 +46,7 @@ pub(crate) struct RespMeta {
 }
 
 /// Writes one response and reports whether the connection stays open.
-pub(crate) async fn write_response<S: AsyncWriteRentVec>(
+pub(crate) async fn write_response<S: FileWriteIo>(
   io: &mut S,
   resp: Response,
   meta: RespMeta,
@@ -113,6 +114,41 @@ pub(crate) async fn write_response<S: AsyncWriteRentVec>(
       res.map_err(SrvError::Io)?;
       Ok(keep)
     }
+    Body::File { file, offset, len } => {
+      if offset.checked_add(len).is_none() {
+        return Err(SrvError::Io(IoError::new(ErrorKind::InvalidInput)));
+      }
+      let bodyless = meta.is_head || status.is_bodyless();
+      let head = encode_head(
+        status,
+        &header_li,
+        Some(len),
+        meta,
+        Framing {
+          bodyless,
+          keep,
+          chunked: false,
+        },
+      )?;
+      let (res, _) = io.write_all(head).await;
+      res.map_err(SrvError::Io)?;
+      if bodyless || len == 0 {
+        return Ok(keep);
+      }
+      if io.try_send_file(&file, offset, len).await? {
+        return Ok(keep);
+      }
+      let mut sent = 0u64;
+      while sent < len {
+        let want = (len - sent).min(FILE_CHUNK_SIZE as u64) as usize;
+        let chunk = read_file_chunk(&file, offset + sent, want)?;
+        let n = chunk.len() as u64;
+        let (res, _) = io.write_all(chunk).await;
+        res.map_err(SrvError::Io)?;
+        sent += n;
+      }
+      Ok(keep)
+    }
     Body::Stream(body) => {
       if body.deferred {
         return write_deferred_stream(io, status, header_li, body, meta, comp).await;
@@ -150,7 +186,7 @@ pub(crate) async fn write_response<S: AsyncWriteRentVec>(
 /// Writes a deferred stream: the head is encoded only after `ChunkTx::write_head`
 /// or the last sender dropped, so late headers and status changes reach the
 /// wire.
-async fn write_deferred_stream<S: AsyncWriteRentVec>(
+async fn write_deferred_stream<S: FileWriteIo>(
   io: &mut S,
   mut status: StatusCode,
   mut header_li: HeaderLi,

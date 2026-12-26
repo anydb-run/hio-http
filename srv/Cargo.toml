@@ -55,6 +55,10 @@ optional = true
 version = "0.2.4"
 path = "../../core/exec"
 
+[dependencies.hio_fs]
+version = "0.2.3"
+path = "../../driver/fs"
+
 [dependencies.hio_http_base]
 version = "0.2.3"
 path = "../http_base"

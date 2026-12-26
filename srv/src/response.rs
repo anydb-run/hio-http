@@ -2,7 +2,7 @@
 
 #[cfg(feature = "compress")]
 use core::mem;
-use std::borrow::Cow;
+use std::{borrow::Cow, fs::File, rc::Rc};
 
 use hio_buf::LocalBuf;
 use itoa::Buffer;
@@ -22,6 +22,15 @@ pub enum Body {
   Buf(LocalBuf),
   /// A chunked stream produced by a handler task.
   Stream(StreamBody),
+  /// A byte range `[offset, offset + len)` backed by an opened file handle.
+  File {
+    /// Opened file handle shared with the response writer.
+    file: Rc<File>,
+    /// Starting byte offset within the file.
+    offset: u64,
+    /// Number of bytes to transmit.
+    len: u64,
+  },
 }
 
 /// HTTP response built by a handler or a middleware.
@@ -114,6 +123,24 @@ impl Response {
   #[inline]
   pub fn stream_body(mut self, body: StreamBody) -> Self {
     self.body = Body::Stream(body);
+    self.empty_len = None;
+    self
+  }
+
+  /// Builds a `200 OK` response streaming `[offset, offset + len)` from `file`.
+  #[inline]
+  pub fn file(file: impl Into<Rc<File>>, offset: u64, len: u64) -> Self {
+    Self::new(StatusCode::OK).file_body(file, offset, len)
+  }
+
+  /// Replaces the body with a file range `[offset, offset + len)`.
+  #[inline]
+  pub fn file_body(mut self, file: impl Into<Rc<File>>, offset: u64, len: u64) -> Self {
+    self.body = Body::File {
+      file: file.into(),
+      offset,
+      len,
+    };
     self.empty_len = None;
     self
   }
@@ -240,12 +267,13 @@ impl Response {
     matches!(self.body, Body::Stream(_))
   }
 
-  /// Byte length of an empty or buffered body, or `None` for a stream.
+  /// Byte length of an empty, buffered, or file body, or `None` for a stream.
   #[inline]
   pub fn body_len(&self) -> Option<u64> {
     match &self.body {
       Body::Empty => Some(self.empty_len.unwrap_or(0)),
       Body::Buf(buf) => Some(buf.len() as u64),
+      Body::File { len, .. } => Some(*len),
       Body::Stream(_) => None,
     }
   }

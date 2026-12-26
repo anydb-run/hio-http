@@ -53,6 +53,7 @@ mod response;
 mod router;
 mod server;
 mod write;
+mod write_file;
 
 /// ALPN token of HTTP/2, for `rustls::ServerConfig::alpn_protocols`.
 #[cfg(feature = "h2")]

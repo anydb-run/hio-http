@@ -15,7 +15,7 @@ use crate::{
   error::{Result, SrvError},
   h1::RequestHead,
   http::{Method, Version},
-  req_body::ReqBody,
+  req_body::{ExpectGate, ReqBody},
 };
 
 /// Address of the connected peer.
@@ -130,6 +130,8 @@ pub struct Ctx<S> {
   matched: Option<Rc<Cell<bool>>>,
   /// Optional bounded streaming request body, taken once by the matched handler.
   stream_body: Option<Rc<RefCell<Option<ReqBody>>>>,
+  /// Optional on-demand `100 Continue` coordinator for HTTP/1.1 streaming requests.
+  expect_continue: Option<Rc<ExpectGate>>,
 }
 
 impl<S> Ctx<S> {
@@ -146,6 +148,7 @@ impl<S> Ctx<S> {
       shared_li: SmallVec::new(),
       matched: None,
       stream_body: None,
+      expect_continue: None,
     }
   }
 
@@ -167,7 +170,15 @@ impl<S> Ctx<S> {
       shared_li: SmallVec::new(),
       matched: None,
       stream_body: Some(Rc::new(RefCell::new(Some(stream_body)))),
+      expect_continue: None,
     }
+  }
+
+  /// Attaches an on-demand `100 Continue` gate for deferred interim confirmation.
+  #[inline]
+  pub(crate) fn with_expect_continue(mut self, gate: Option<Rc<ExpectGate>>) -> Self {
+    self.expect_continue = gate;
+    self
   }
 
   /// Connected peer.
@@ -283,6 +294,23 @@ impl<S> Ctx<S> {
     Ok(self.body.clone())
   }
 
+  /// Writes `100 Continue` on demand when the request asked for it.
+  ///
+  /// Calling this method after pre-checks lets the handler accept the payload
+  /// before pulling chunks. Requests without `Expect: 100-continue`, empty
+  /// bodies, HTTP/2, HTTP/3, or repeated calls treat this as a no-op.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SrvError::Io`] if writing the interim response to the client
+  /// fails.
+  pub async fn send_continue(&self) -> Result<()> {
+    if let Some(gate) = &self.expect_continue {
+      gate.release().await?;
+    }
+    Ok(())
+  }
+
   /// First value of the field named `name`, compared case-insensitively.
   #[inline]
   pub fn header(&self, name: &str) -> Option<&str> {
@@ -389,6 +417,7 @@ impl<S> Ctx<S> {
       shared_li: self.shared_li.clone(),
       matched: self.matched.as_ref().map(Rc::clone),
       stream_body: self.stream_body.as_ref().map(Rc::clone),
+      expect_continue: self.expect_continue.as_ref().map(Rc::clone),
     }
   }
 
@@ -407,6 +436,7 @@ impl<S> Ctx<S> {
       shared_li: self.shared_li,
       matched: self.matched,
       stream_body: self.stream_body,
+      expect_continue: self.expect_continue,
     }
   }
 
@@ -432,6 +462,7 @@ impl<S> Clone for Ctx<S> {
       shared_li: self.shared_li.clone(),
       matched: self.matched.as_ref().map(Rc::clone),
       stream_body: self.stream_body.as_ref().map(Rc::clone),
+      expect_continue: self.expect_continue.as_ref().map(Rc::clone),
     }
   }
 }

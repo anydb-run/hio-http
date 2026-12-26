@@ -122,6 +122,12 @@ impl<I> PrefixedIo<I> {
     Self { io, prefix, pos: 0 }
   }
 
+  /// Borrows the underlying transport.
+  #[inline]
+  pub(crate) const fn inner_ref(&self) -> &I {
+    &self.io
+  }
+
   /// Drops the heap prefix once every byte was handed out.
   #[inline]
   fn release_prefix(&mut self) {
