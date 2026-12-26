@@ -1,198 +1,22 @@
 //! HTTP/3 request, streaming, cancellation and GOAWAY over real loopback UDP.
 
+mod common;
+
 use std::{
-  cell::{Cell, RefCell},
-  future::Future,
-  net::SocketAddr,
+  cell::Cell,
   rc::Rc,
-  sync::Arc,
   time::{Duration, Instant},
 };
 
+use common::{Rig, Runtime, SERVER_NAME};
 use hio_buf::LocalBuf;
-use hio_exec::{Executor, join, sleep, spawn_local, timeout};
+use hio_exec::{join, sleep, spawn_local, timeout};
 use hio_h3::{
   CANCEL_PUSH, DATA, Error as H3Error, GOAWAY, H3ClientConn, H3ConnCfg, H3ServerConn, HEADERS,
   HeaderField, MAX_PUSH_ID, PUSH_PROMISE, RequestHead, ResponseHead, SETTINGS, code,
 };
-#[cfg(target_os = "linux")]
-use hio_linux::{LinuxDriver as PlatDriver, LinuxWake as PlatWake};
-#[cfg(target_os = "macos")]
-use hio_mac::{MacDriver as PlatDriver, MacWake as PlatWake};
-use hio_net::NetCore;
-use hio_quic::{
-  ClientCfg, Endpoint, EndpointCfg, Error as QuicError, ServerCfg, crypto::provider, varint,
-};
-use hio_quic_dcid::DcidRoute;
-use hio_signal::ShutdownFlag;
-use hio_trait::{DriverCfg, IoResult};
-use hio_udp::UdpSock;
-
-thread_local! {
-  static CURRENT_NET: RefCell<Option<NetCore<PlatDriver>>> = const { RefCell::new(None) };
-}
-
-struct NetGuard(Option<NetCore<PlatDriver>>);
-
-impl Drop for NetGuard {
-  fn drop(&mut self) {
-    let prev = self.0.take();
-    CURRENT_NET.with(|slot| {
-      *slot.borrow_mut() = prev;
-    });
-  }
-}
-
-struct Runtime {
-  driver: Rc<PlatDriver>,
-  _wake: PlatWake,
-}
-
-impl Runtime {
-  fn new() -> IoResult<Self> {
-    let (driver, wake) = PlatDriver::new(&DriverCfg::new())?;
-    Ok(Self {
-      driver,
-      _wake: wake,
-    })
-  }
-
-  fn block_on<F: Future>(&self, fut: F) -> F::Output {
-    let core = NetCore::new(Rc::clone(&self.driver));
-    let prev = CURRENT_NET.with(|slot| slot.borrow_mut().replace(core));
-    let _guard = NetGuard(prev);
-    Executor::new(Rc::clone(&self.driver)).block_on(fut)
-  }
-}
-
-fn current_net_core() -> NetCore<PlatDriver> {
-  CURRENT_NET.with(|slot| {
-    slot
-      .borrow()
-      .as_ref()
-      .expect("current_net_core called outside Runtime::block_on")
-      .clone()
-  })
-}
+use hio_quic::{Error as QuicError, varint};
 use itoa::Buffer;
-use rustls::{
-  ClientConfig, RootCertStore, ServerConfig,
-  pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
-};
-
-/// Server name carried by the generated certificate.
-const SERVER_NAME: &str = "localhost";
-
-/// ALPN protocol both endpoints negotiate.
-const ALPN: &[u8] = hio_h3::ALPN_H3;
-
-/// Loopback address on an ephemeral port.
-fn any_addr() -> SocketAddr {
-  "127.0.0.1:0".parse().expect("loopback address")
-}
-
-/// Builds a self-signed client/server pair.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls QUIC configuration is shared through Arc"
-)]
-fn tls_pair() -> (Arc<ClientConfig>, Arc<ServerConfig>) {
-  let cert_der = CertificateDer::from(hio_fixture::LOCALHOST_CERT_DER);
-  let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(hio_fixture::KEY_DER));
-  let mut root = RootCertStore::empty();
-  root.add(cert_der.clone()).expect("trust anchor");
-  let mut client = ClientConfig::builder_with_provider(Arc::new(provider()))
-    .with_safe_default_protocol_versions()
-    .expect("safe protocol versions")
-    .with_root_certificates(root)
-    .with_no_client_auth();
-  client.alpn_protocols = vec![ALPN.to_vec()];
-  let mut server = ServerConfig::builder_with_provider(Arc::new(provider()))
-    .with_safe_default_protocol_versions()
-    .expect("safe protocol versions")
-    .with_no_client_auth()
-    .with_single_cert(vec![cert_der], key)
-    .expect("server configuration");
-  server.alpn_protocols = vec![ALPN.to_vec()];
-  (Arc::new(client), Arc::new(server))
-}
-
-/// Server and client endpoints plus their event-loop tasks.
-struct Rig {
-  /// Server endpoint.
-  server: Rc<Endpoint<PlatDriver>>,
-  /// Client endpoint.
-  client: Rc<Endpoint<PlatDriver>>,
-  /// Address the client dials.
-  addr: SocketAddr,
-  /// Server shutdown latch.
-  server_flag: ShutdownFlag,
-  /// Client shutdown latch.
-  client_flag: ShutdownFlag,
-}
-
-impl Rig {
-  /// Builds both endpoints and starts their loops.
-  fn new() -> Self {
-    let (client_tls, server_tls) = tls_pair();
-    let server = Rc::new(
-      Endpoint::server(
-        UdpSock::bind(current_net_core(), any_addr()).expect("server socket"),
-        ServerCfg {
-          cfg: EndpointCfg::default().with_identity(DcidRoute::new(0, 0)),
-          tls: server_tls,
-        },
-      )
-      .expect("server endpoint"),
-    );
-    let client = Rc::new(
-      Endpoint::client(
-        UdpSock::bind(current_net_core(), any_addr()).expect("client socket"),
-        ClientCfg {
-          cfg: EndpointCfg::default().with_identity(DcidRoute::new(0, 0)),
-          tls: client_tls,
-        },
-      )
-      .expect("client endpoint"),
-    );
-    let addr = server.local_addr().expect("server address");
-    let server_flag = ShutdownFlag::new();
-    let client_flag = ShutdownFlag::new();
-    for (endpoint, flag) in [
-      (Rc::clone(&server), server_flag.clone()),
-      (Rc::clone(&client), client_flag.clone()),
-    ] {
-      spawn_local(async move {
-        let _ = endpoint.run(&flag).await;
-      })
-      .detach();
-    }
-    Self {
-      server,
-      client,
-      addr,
-      server_flag,
-      client_flag,
-    }
-  }
-
-  /// Completes one QUIC handshake.
-  async fn connect(&self) -> (hio_quic::QuicConn, hio_quic::QuicConn) {
-    let pair = timeout(
-      Duration::from_secs(10),
-      join(
-        self.server.accept(),
-        self.client.connect(self.addr, SERVER_NAME),
-      ),
-    )
-    .await
-    .expect("handshake timed out");
-    (
-      pair.0.expect("server handshake"),
-      pair.1.expect("client handshake"),
-    )
-  }
-}
 
 /// Builds a request head.
 fn request_head(path: &str, extra: &[(&str, &str)]) -> RequestHead {
@@ -214,7 +38,7 @@ fn informational_heads_are_capped() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
     for (info_cnt, expect_ok) in [(8_usize, true), (9, false)] {
-      let rig = Rig::new();
+      let rig = Rig::with_cfg(None, None, None);
       let (mut server, client) = h3_pair(&rig).await;
       let client_task = spawn_local(async move {
         let mut reader = client
@@ -246,8 +70,7 @@ fn informational_heads_are_capped() {
         assert!(!err.is_connection(), "the stream alone must be reset");
       }
 
-      rig.client_flag.set();
-      rig.server_flag.set();
+      rig.stop();
     }
   });
 }
@@ -256,7 +79,7 @@ fn informational_heads_are_capped() {
 fn request_response_and_dynamic_compression() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let cfg = H3ConnCfg::default();
     let (server_h3, client_h3) = join(
@@ -316,7 +139,7 @@ fn request_response_and_dynamic_compression() {
 fn zero_chunk_size_returns_none_without_panicking() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server, client) = h3_pair(&rig).await;
     let server_task = spawn_local(async move {
       let req = accept_one(&mut server).await;
@@ -357,7 +180,7 @@ fn zero_chunk_size_returns_none_without_panicking() {
 fn connection_specific_response_fields_are_rejected() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let cfg = H3ConnCfg::default();
     let (server_h3, client_h3) = join(
@@ -425,7 +248,7 @@ fn connection_specific_response_fields_are_rejected() {
 fn response_oversized_for_peer_is_rejected() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let client_cfg = H3ConnCfg {
       max_head_len: 64,
@@ -467,7 +290,7 @@ fn response_oversized_for_peer_is_rejected() {
 fn client_stop_sending_wakes_the_server_writer() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let cfg = H3ConnCfg::default();
     let (server_h3, client_h3) = join(
@@ -528,7 +351,7 @@ fn client_stop_sending_wakes_the_server_writer() {
 fn dropped_response_reader_stops_the_server_writer() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_h3, client_h3) = h3_pair(&rig).await;
     let mut server_h3 = server_h3;
     let stopped = Rc::new(Cell::new(false));
@@ -593,7 +416,7 @@ fn dropped_response_reader_stops_the_server_writer() {
 fn dropped_request_body_stops_the_client_sender() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server_h3, client_h3) = h3_pair(&rig).await;
 
     let server_task = spawn_local(async move {
@@ -630,7 +453,7 @@ fn invalid_goaway_preserves_the_next_send() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
     for limit in [4, varint::MAX - 3] {
-      let rig = Rig::new();
+      let rig = Rig::with_cfg(None, None, None);
       let (mut server, client) = h3_pair(&rig).await;
       for id in [1, 2, 3, 1_u64 << 62] {
         let err = server.goaway_with(id).await.expect_err("invalid stream id");
@@ -668,7 +491,7 @@ fn invalid_goaway_preserves_the_next_send() {
 fn goaway_keeps_an_accepted_stream_running() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let cfg = H3ConnCfg::default();
     let (server_h3, client_h3) = join(
@@ -834,7 +657,7 @@ fn request_section(path: &str) -> Vec<u8> {
 fn grease_frame_before_headers_is_skipped() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server, client) = h3_pair(&rig).await;
     let stream = client.conn().open_bidi().await.expect("open bidi");
     let mut out = Vec::new();
@@ -861,7 +684,7 @@ fn grease_frame_before_headers_is_skipped() {
 fn data_before_headers_is_a_connection_error() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server, client) = h3_pair(&rig).await;
     let stream = client.conn().open_bidi().await.expect("open bidi");
     let mut out = Vec::new();
@@ -882,7 +705,7 @@ fn data_before_headers_is_a_connection_error() {
 fn first_control_frame_must_be_setting() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let mut server = H3ServerConn::accept(server_conn, H3ConnCfg::default())
       .await
@@ -905,7 +728,7 @@ fn first_control_frame_must_be_setting() {
 fn duplicate_control_stream_is_rejected() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let mut server = H3ServerConn::accept(server_conn, H3ConnCfg::default())
       .await
@@ -931,7 +754,7 @@ fn duplicate_control_stream_is_rejected() {
 fn request_trailer_follows_the_body() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server, client) = h3_pair(&rig).await;
     let stream = client.conn().open_bidi().await.expect("open bidi");
     let mut out = Vec::new();
@@ -965,7 +788,7 @@ fn request_trailer_follows_the_body() {
 fn body_shorter_than_content_length_is_a_message_error() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server, client) = h3_pair(&rig).await;
     let stream = client.conn().open_bidi().await.expect("open bidi");
     let mut out = Vec::new();
@@ -999,7 +822,7 @@ fn body_shorter_than_content_length_is_a_message_error() {
 fn goaway_payload_must_encode_exactly_one_identifier() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let mut server = H3ServerConn::accept(server_conn, H3ConnCfg::default())
       .await
@@ -1023,7 +846,7 @@ fn goaway_payload_must_encode_exactly_one_identifier() {
 fn goaway_identifier_must_not_increase() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let mut server = H3ServerConn::accept(server_conn, H3ConnCfg::default())
       .await
@@ -1048,7 +871,7 @@ fn goaway_identifier_must_not_increase() {
 fn stream_reset_does_not_close_the_connection() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server, client) = h3_pair(&rig).await;
 
     // A request that the client abandons must only end its own stream.
@@ -1085,7 +908,7 @@ fn stream_reset_does_not_close_the_connection() {
 fn critical_encoder_stream_reset_fails_the_connection() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let mut server = H3ServerConn::accept(server_conn, H3ConnCfg::default())
       .await
@@ -1136,7 +959,7 @@ fn critical_encoder_stream_reset_fails_the_connection() {
 fn not_modified_with_content_length_has_no_body() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server, client) = h3_pair(&rig).await;
 
     let client_task = spawn_local(async move {
@@ -1247,7 +1070,7 @@ fn scheme_case_and_connect_authority_are_validated() {
 fn buffered_payload_does_not_block_the_body_read() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server, client) = h3_pair(&rig).await;
     let stream = client.conn().open_bidi().await.expect("open bidi");
     let mut out = Vec::new();
@@ -1282,7 +1105,7 @@ fn buffered_payload_does_not_block_the_body_read() {
 fn malformed_request_only_resets_its_stream() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server, client) = h3_pair(&rig).await;
 
     // A field section without `:method` fails the head with `Error::Head`.
@@ -1333,7 +1156,7 @@ fn malformed_request_only_resets_its_stream() {
 fn not_modified_with_data_is_rejected() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server, client) = h3_pair(&rig).await;
 
     let client_task = spawn_local(async move {
@@ -1364,7 +1187,7 @@ fn not_modified_with_data_is_rejected() {
 fn stopped_response_head_releases_the_encoder() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     // A single blocked stream makes the dynamic-table budget observable: the
     // failed head has to release its reference before the sibling may use it.
     let (server_conn, client_conn) = rig.connect().await;
@@ -1433,7 +1256,7 @@ fn stopped_response_head_releases_the_encoder() {
 fn client_rejects_an_unaligned_goaway_identifier() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let ctrl = server_conn.open_uni().await.expect("control stream");
     let mut out = vec![0];
@@ -1465,7 +1288,7 @@ fn client_rejects_an_unaligned_goaway_identifier() {
 fn client_rejects_a_server_push_stream() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let ctrl = server_conn.open_uni().await.expect("control stream");
     let mut out = vec![0];
@@ -1499,7 +1322,7 @@ fn client_rejects_a_server_push_stream() {
 fn server_rejects_cancel_push_without_a_promise() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let mut server = H3ServerConn::accept(server_conn, H3ConnCfg::default())
       .await
@@ -1522,7 +1345,7 @@ fn server_rejects_cancel_push_without_a_promise() {
 fn server_rejects_a_decreasing_max_push_id() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let mut server = H3ServerConn::accept(server_conn, H3ConnCfg::default())
       .await
@@ -1546,7 +1369,7 @@ fn server_rejects_a_decreasing_max_push_id() {
 fn server_accepts_an_equal_max_push_id() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let mut server = H3ServerConn::accept(server_conn, H3ConnCfg::default())
       .await
@@ -1583,7 +1406,7 @@ fn server_accepts_an_equal_max_push_id() {
 fn client_rejects_cancel_push_without_a_promise() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let ctrl = server_conn.open_uni().await.expect("control stream");
     let mut out = vec![0];
@@ -1615,7 +1438,7 @@ fn client_rejects_cancel_push_without_a_promise() {
 fn head_budget_bounds_a_lazy_response_head_read() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     // The client only opens a request once the server SETTINGS arrived.
     let ctrl = server_conn.open_uni().await.expect("control stream");
@@ -1682,7 +1505,7 @@ fn head_budget_bounds_a_lazy_response_head_read() {
 fn writer_fail_stream_level_only_resets_its_stream() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server, client) = h3_pair(&rig).await;
 
     let server_task = spawn_local(async move {
@@ -1726,7 +1549,7 @@ fn writer_fail_stream_level_only_resets_its_stream() {
 fn writer_fail_connection_error_closes_the_connection() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server, client) = h3_pair(&rig).await;
 
     let server_task = spawn_local(async move {
@@ -1761,7 +1584,7 @@ fn writer_fail_connection_error_closes_the_connection() {
 fn push_promise_before_the_head_is_an_id_error() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     // The client opens a request only after the server SETTINGS arrived.
     let ctrl = server_conn.open_uni().await.expect("control stream");
@@ -1801,7 +1624,7 @@ fn push_promise_before_the_head_is_an_id_error() {
 fn push_promise_after_the_head_is_an_id_error() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (server_conn, client_conn) = rig.connect().await;
     let ctrl = server_conn.open_uni().await.expect("control stream");
     let mut out = vec![0];
@@ -1846,7 +1669,7 @@ fn push_promise_after_the_head_is_an_id_error() {
 fn server_rejects_push_promise_on_a_request_stream() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let rig = Rig::new();
+    let rig = Rig::with_cfg(None, None, None);
     let (mut server, client) = h3_pair(&rig).await;
     let stream = client.conn().open_bidi().await.expect("open bidi");
     let mut out = Vec::new();

@@ -513,12 +513,36 @@ pub(super) async fn skip_payload(reader: &mut FrameReader, len: u64) -> Result<(
   Ok(())
 }
 
+/// Cancels a stream in the QPACK decoder if `decode_block` is dropped while
+/// blocked on an unseen dynamic table insertion.
+struct CancelGuard<'a> {
+  /// Shared protocol state.
+  shared: &'a H3Shared,
+  /// Request stream identifier.
+  stream_id: u64,
+  /// Whether `stream_id` currently owns an entry in `blocked_li`.
+  blocked: bool,
+}
+
+impl Drop for CancelGuard<'_> {
+  fn drop(&mut self) {
+    if self.blocked {
+      self.shared.cancel_stream(self.stream_id);
+    }
+  }
+}
+
 /// Decodes one field section, waiting for the peer encoder stream when needed.
 pub(super) async fn decode_block(
   shared: &H3Shared,
   block: &LocalBuf,
   stream_id: u64,
 ) -> Result<Vec<HeaderField>> {
+  let mut guard = CancelGuard {
+    shared,
+    stream_id,
+    blocked: false,
+  };
   loop {
     let res = {
       let mut state = shared.state.borrow_mut();
@@ -527,18 +551,25 @@ pub(super) async fn decode_block(
     shared.flush_dec();
     match res {
       Ok(field_li) => {
+        guard.blocked = false;
         return Ok(field_li);
       }
       Err(Error::Blocked(_)) => {
         if shared.transport_closed() {
+          guard.blocked = false;
           return Err(Error::Closed);
         }
         if let Some(code) = shared.closed() {
+          guard.blocked = false;
           return Err(Error::h3(code, "connection closed while blocked"));
         }
+        guard.blocked = true;
         shared.table_notify.notified().await;
       }
-      Err(err) => return Err(err),
+      Err(err) => {
+        guard.blocked = false;
+        return Err(err);
+      }
     }
   }
 }

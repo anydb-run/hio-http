@@ -227,9 +227,9 @@ impl Drop for BodyReader {
   fn drop(&mut self) {
     // An abandoned body must also stop the peer: it may still be filling this
     // stream's flow-control window, and the credit stays reserved until the
-    // stream is reset. QPACK cancellation is independent of that.
+    // stream is reset. Pending QPACK blocked-stream cancellation is handled by
+    // `decode_block`'s drop guard.
     if !self.done.get() {
-      self.shared.cancel_stream(self.stream_id);
       let _ = self.reader.recv().stop_sending(code::H3_REQUEST_CANCELLED);
     }
   }
