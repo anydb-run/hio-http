@@ -303,6 +303,9 @@ where
         }
       }
     } else {
+      // Buffered mode (`stream_body == false`) must collect the entire request
+      // body before invoking the router, so `100 Continue` cannot be deferred
+      // to the handler and is confirmed eagerly before reading the payload.
       if expect == ExpectMode::DelayContinue
         && let Err(err) = send_100_continue(conn.io_mut()).await
       {

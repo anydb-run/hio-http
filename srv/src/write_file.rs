@@ -2,20 +2,32 @@
 //! and bounded `64 KiB` positional reads for TLS, HTTP/2, HTTP/3, and mocks.
 
 #[cfg(unix)]
-use core::any::Any;
-use core::{future::Future, pin::Pin};
+use core::any::TypeId;
 #[cfg(unix)]
-use core::{mem, mem::ManuallyDrop};
+use core::mem::ManuallyDrop;
+use core::{
+  cell::RefCell,
+  ffi::c_void,
+  future::Future,
+  marker::{PhantomData, PhantomPinned},
+  mem::{self, MaybeUninit, align_of, size_of},
+  pin::Pin,
+  ptr,
+  result::Result as StdResult,
+  task::{Context, Poll},
+};
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
+use std::{fs::File, io::ErrorKind as StdErrorKind};
 #[cfg(unix)]
-use std::os::{
-  fd::{AsFd, AsRawFd, RawFd},
-  unix::fs::FileExt,
+use std::{
+  os::{
+    fd::{AsFd, AsRawFd, RawFd},
+    unix::fs::FileExt,
+  },
+  rc::Rc,
 };
-use std::{fs::File, io::ErrorKind as StdErrorKind, rc::Rc};
 
-use hio_buf::LocalBuf;
 #[cfg(unix)]
 use hio_fs::send_file_exact;
 use hio_tcp::TcpStream;
@@ -34,10 +46,121 @@ use crate::error::{Result, SrvError};
 use crate::h2::PrefixedIo;
 
 /// Bounded chunk size used when reading [`crate::Body::File`] in userspace.
-pub(crate) const FILE_CHUNK_SIZE: usize = 64 * 1024;
+const FILE_CHUNK_SIZE: usize = 64 * 1024;
 
-/// Boxed single-request zero-copy future returned by a configured [`SendFileHook`].
-pub(crate) type SendFileFut<'a> = Pin<Box<dyn Future<Output = Result<bool>> + 'a>>;
+/// Maximum number of reusable `64 KiB` scratch buffers cached per core thread.
+const FILE_SCRATCH_POOL_MAX: usize = 4;
+
+/// Byte capacity reserved inline for [`SendFileFut`] before spilling to heap.
+const SEND_FILE_INLINE_BYTES: usize = 512;
+
+thread_local! {
+  static FILE_SCRATCH_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+type PollSendFileFn = unsafe fn(*mut c_void, &mut Context<'_>) -> Poll<Result<bool>>;
+type DropSendFileFn = unsafe fn(*mut c_void);
+type BoxedSendFileFut<'a> = Pin<Box<dyn Future<Output = Result<bool>> + 'a>>;
+
+#[repr(C, align(16))]
+struct InlineSlot([u128; SEND_FILE_INLINE_BYTES / size_of::<u128>()]);
+
+/// Polls an inline-stored concrete `SendFileFut` future.
+unsafe fn poll_inline<F: Future<Output = Result<bool>>>(
+  ptr: *mut c_void,
+  cx: &mut Context<'_>,
+) -> Poll<Result<bool>> {
+  // SAFETY: caller ensures `ptr` points to a pinned, initialized `F`.
+  let fut = unsafe { Pin::new_unchecked(&mut *ptr.cast::<F>()) };
+  fut.poll(cx)
+}
+
+/// Drops an inline-stored concrete `SendFileFut` future in place.
+unsafe fn drop_inline<F>(ptr: *mut c_void) {
+  // SAFETY: caller drops the initialized `F` exactly once inside `Drop`.
+  unsafe { ptr::drop_in_place(ptr.cast::<F>()) };
+}
+
+/// Polls a boxed fallback `SendFileFut` stored inside `InlineSlot`.
+unsafe fn poll_boxed(ptr: *mut c_void, cx: &mut Context<'_>) -> Poll<Result<bool>> {
+  // SAFETY: caller ensures `ptr` points to an initialized `BoxedSendFileFut`.
+  let fut = unsafe { &mut *ptr.cast::<BoxedSendFileFut<'_>>() };
+  fut.as_mut().poll(cx)
+}
+
+/// Drops a boxed fallback `SendFileFut` stored inside `InlineSlot`.
+unsafe fn drop_boxed(ptr: *mut c_void) {
+  // SAFETY: caller drops the initialized `BoxedSendFileFut` once inside `Drop`.
+  unsafe { ptr::drop_in_place(ptr.cast::<BoxedSendFileFut<'_>>()) };
+}
+
+/// Type-erased zero-copy future kept inline on the stack when it fits.
+pub(crate) struct SendFileFut<'a> {
+  slot: MaybeUninit<InlineSlot>,
+  poll: PollSendFileFn,
+  drop_fn: DropSendFileFn,
+  _life: PhantomData<&'a ()>,
+  _pinned: PhantomPinned,
+}
+
+impl<'a> SendFileFut<'a> {
+  /// Places `fut` inline in the stack slot when size and alignment fit,
+  /// spilling to a heap box only for oversized custom driver futures.
+  #[inline]
+  pub(crate) fn new<F: Future<Output = Result<bool>> + 'a>(fut: F) -> Self {
+    let mut slot = MaybeUninit::<InlineSlot>::uninit();
+    if size_of::<F>() <= size_of::<InlineSlot>() && align_of::<F>() <= align_of::<InlineSlot>() {
+      // SAFETY: size and alignment checks above guarantee `slot` can hold `F`;
+      // routing through `c_void` preserves alignment without false lints.
+      unsafe {
+        slot.as_mut_ptr().cast::<c_void>().cast::<F>().write(fut);
+      }
+      Self {
+        slot,
+        poll: poll_inline::<F>,
+        drop_fn: drop_inline::<F>,
+        _life: PhantomData,
+        _pinned: PhantomPinned,
+      }
+    } else {
+      let boxed: BoxedSendFileFut<'a> = Box::pin(fut);
+      // SAFETY: `BoxedSendFileFut` is a 16-byte wide pointer whose size and
+      // alignment always fit inside the 512-byte `align(16)` `InlineSlot`.
+      unsafe {
+        slot
+          .as_mut_ptr()
+          .cast::<c_void>()
+          .cast::<BoxedSendFileFut<'a>>()
+          .write(boxed);
+      }
+      Self {
+        slot,
+        poll: poll_boxed,
+        drop_fn: drop_boxed,
+        _life: PhantomData,
+        _pinned: PhantomPinned,
+      }
+    }
+  }
+}
+
+impl Future for SendFileFut<'_> {
+  type Output = Result<bool>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    // SAFETY: `self` is pinned and `slot` stays pinned in place until `Drop`.
+    let this = unsafe { self.get_unchecked_mut() };
+    // SAFETY: `slot` holds an initialized future compatible with `this.poll`.
+    unsafe { (this.poll)(this.slot.as_mut_ptr().cast::<c_void>(), cx) }
+  }
+}
+
+impl Drop for SendFileFut<'_> {
+  fn drop(&mut self) {
+    // SAFETY: `slot` holds an initialized value dropped once here.
+    unsafe { (self.drop_fn)(self.slot.as_mut_ptr().cast::<c_void>()) };
+  }
+}
 
 /// Type-erased zero-copy hook installed when [`crate::Server::with_send_file`] is enabled.
 pub(crate) type SendFileHook<D> =
@@ -145,21 +268,6 @@ impl<S: TlsIo> FileWriteIo for TlsStream<S> {
   }
 }
 
-impl<D: TcpDriver> FileWriteIo for TcpStream<D> {
-  #[inline]
-  async fn try_send_file(&mut self, _file: &File, _offset: u64, _len: u64) -> Result<bool> {
-    Ok(false)
-  }
-}
-
-#[cfg(feature = "h2")]
-impl<I: FileWriteIo> FileWriteIo for PrefixedIo<I> {
-  #[inline]
-  async fn try_send_file(&mut self, _file: &File, _offset: u64, _len: u64) -> Result<bool> {
-    Ok(false)
-  }
-}
-
 /// Temporarily adopted OS file descriptor owned by `driver` for one transfer.
 #[cfg(unix)]
 struct AdoptedDriverFile<D: FsDriver> {
@@ -194,9 +302,17 @@ impl<D: FsDriver> Drop for AdoptedDriverFile<D> {
 #[cfg(unix)]
 #[inline]
 fn raw_fd_to_handle<H: Copy + 'static>(fd: RawFd) -> Option<H> {
-  let mut slot = Some(fd);
-  let any_ref: &mut dyn Any = &mut slot;
-  any_ref.downcast_mut::<Option<H>>().and_then(Option::take)
+  if TypeId::of::<H>() != TypeId::of::<RawFd>() {
+    return None;
+  }
+  let bytes = fd.to_ne_bytes();
+  let mut dst = MaybeUninit::<H>::uninit();
+  // SAFETY: `TypeId::of::<H>() == TypeId::of::<RawFd>()` guarantees `H` and
+  // `RawFd` share identical size and alignment; copying `bytes` initializes `dst`.
+  unsafe {
+    ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_mut_ptr().cast::<u8>(), bytes.len());
+    Some(dst.assume_init())
+  }
 }
 
 /// Executes [`send_file_exact`] over `tcp` for a Unix file descriptor.
@@ -237,11 +353,12 @@ where
     driver: Rc::clone(driver),
     file: ManuallyDrop::new(raw_file),
   };
-  match send_file_exact(&adopted, tcp, offset, len).await {
-    Ok(()) => Ok(true),
-    Err(err) if err.kind() == ErrorKind::Unsupported => Ok(false),
-    Err(err) => Err(SrvError::Io(err)),
-  }
+  // Once `send_file_exact` starts writing to `tcp`, partial bytes may already
+  // have reached the peer; never fall back to re-sending from `offset + 0`.
+  send_file_exact(&adopted, tcp, offset, len)
+    .await
+    .map_err(SrvError::Io)?;
+  Ok(true)
 }
 
 /// Non-Unix targets fall back to positional userspace file reads.
@@ -259,31 +376,113 @@ where
   Ok(false)
 }
 
-/// Reads up to `want` bytes from `file` at positional `offset` without moving
-/// the descriptor cursor.
-pub(crate) fn read_file_chunk(file: &File, offset: u64, want: usize) -> Result<LocalBuf> {
-  if want == 0 {
-    return Ok(LocalBuf::new());
+/// Validates that `[offset, offset + len)` does not overflow `u64`.
+#[inline]
+pub(crate) fn check_file_range(offset: u64, len: u64) -> Result<()> {
+  if offset.checked_add(len).is_none() {
+    return Err(SrvError::Io(IoError::new(ErrorKind::InvalidInput)));
   }
-  let mut buf = vec![0u8; want];
+  Ok(())
+}
+
+/// Outcome failure while pumping [`crate::Body::File`] chunks in userspace.
+pub(crate) enum FilePumpErr<E> {
+  /// Positional file read failed or hit premature EOF.
+  Read(SrvError),
+  /// Transport write callback failed.
+  Write(E),
+  /// Caller requested early termination before the next read.
+  Stopped,
+}
+
+/// Returns a thread-local scratch buffer to its bounded cache on drop.
+struct ScratchBufGuard(Vec<u8>);
+
+impl ScratchBufGuard {
+  fn acquire(cap: usize) -> Self {
+    let want = cap.min(FILE_CHUNK_SIZE);
+    let mut buf = Vec::new();
+    if let Some(cached) = FILE_SCRATCH_POOL.with(|pool| pool.borrow_mut().pop()) {
+      buf = cached;
+    }
+    if buf.len() < want {
+      buf.resize(want, 0);
+    }
+    Self(buf)
+  }
+}
+
+impl Drop for ScratchBufGuard {
+  fn drop(&mut self) {
+    let buf = mem::take(&mut self.0);
+    if buf.capacity() >= FILE_CHUNK_SIZE && buf.capacity() <= FILE_CHUNK_SIZE * 2 {
+      FILE_SCRATCH_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < FILE_SCRATCH_POOL_MAX {
+          pool.push(buf);
+        }
+      });
+    }
+  }
+}
+
+/// Reads up to `dst.len()` bytes from `file` at positional `offset` without
+/// moving the descriptor cursor.
+fn read_file_into(file: &File, offset: u64, dst: &mut [u8]) -> Result<usize> {
+  if dst.is_empty() {
+    return Ok(0);
+  }
   loop {
     #[cfg(unix)]
-    let res = file.read_at(&mut buf, offset);
+    let res = file.read_at(dst, offset);
     #[cfg(not(unix))]
     let res = {
       let mut handle = file;
       handle
         .seek(SeekFrom::Start(offset))
-        .and_then(|_| handle.read(&mut buf))
+        .and_then(|_| handle.read(dst))
     };
     match res {
       Ok(0) => return Err(SrvError::Io(IoError::new(ErrorKind::UnexpectedEof))),
-      Ok(n) => {
-        buf.truncate(n);
-        return Ok(LocalBuf::from_vec(buf));
-      }
+      Ok(n) => return Ok(n),
       Err(err) if err.kind() == StdErrorKind::Interrupted => continue,
       Err(err) => return Err(SrvError::Io(IoError::from(err))),
     }
   }
+}
+
+/// Streams `[offset, offset + len)` from `file` through `write_chunk` while
+/// reusing a single bounded scratch buffer across every chunk.
+pub(crate) async fn pump_file_chunks<E, S, F>(
+  file: &File,
+  offset: u64,
+  len: u64,
+  mut should_stop: S,
+  mut write_chunk: F,
+) -> StdResult<(), FilePumpErr<E>>
+where
+  S: FnMut() -> bool,
+  F: AsyncFnMut(Vec<u8>, usize, bool) -> StdResult<Vec<u8>, E>,
+{
+  if len == 0 {
+    return Ok(());
+  }
+  let mut guard = ScratchBufGuard::acquire(len.min(FILE_CHUNK_SIZE as u64) as usize);
+  let mut sent = 0u64;
+  while sent < len {
+    if should_stop() {
+      return Err(FilePumpErr::Stopped);
+    }
+    let want = (len - sent).min(FILE_CHUNK_SIZE as u64) as usize;
+    let read_len =
+      read_file_into(file, offset + sent, &mut guard.0[..want]).map_err(FilePumpErr::Read)?;
+    let n = read_len as u64;
+    let is_last = sent + n == len;
+    let buf = mem::take(&mut guard.0);
+    guard.0 = write_chunk(buf, read_len, is_last)
+      .await
+      .map_err(FilePumpErr::Write)?;
+    sent += n;
+  }
+  Ok(())
 }

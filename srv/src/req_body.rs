@@ -330,11 +330,12 @@ impl ReqBody {
     if self.done {
       return Ok(None);
     }
-    if let Some(gate) = self.expect.take()
-      && let Err(err) = gate.release().await
-    {
-      self.done = true;
-      return Err(err);
+    if let Some(gate) = self.expect.as_ref() {
+      if let Err(err) = gate.release().await {
+        self.done = true;
+        return Err(err);
+      }
+      self.expect = None;
     }
     loop {
       let next = match &mut self.src {

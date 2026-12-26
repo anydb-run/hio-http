@@ -22,7 +22,7 @@ use crate::{
   error::SrvError,
   http::{HeaderLi, RespCompress, StatusCode, clamp_status},
   response::{Body, Response},
-  write_file::{FILE_CHUNK_SIZE, read_file_chunk},
+  write_file::{FilePumpErr, check_file_range, pump_file_chunks},
 };
 
 /// `DATA` frames one stream queues before yielding the write path.
@@ -157,7 +157,7 @@ async fn write_file(shared: &Rc<Shared>, slot: &Rc<StreamSlot>, spec: FileSpec<'
     len,
     is_head,
   } = spec;
-  if offset.checked_add(len).is_none() {
+  if check_file_range(offset, len).is_err() {
     reset_aborted_stream(shared, slot);
     return;
   }
@@ -166,22 +166,25 @@ async fn write_file(shared: &Rc<Shared>, slot: &Rc<StreamSlot>, spec: FileSpec<'
   if !queue_head(shared, slot, status, &header_li, Some(len), end) || end {
     return;
   }
-  let mut sent = 0u64;
-  while sent < len {
-    if slot.extra.aborted.get() {
-      return;
-    }
-    let want = (len - sent).min(FILE_CHUNK_SIZE as u64) as usize;
-    let Ok(chunk) = read_file_chunk(file, offset + sent, want) else {
-      reset_aborted_stream(shared, slot);
-      return;
-    };
-    let n = chunk.len() as u64;
-    let is_last = sent + n == len;
-    if !send_data(shared, slot, chunk, is_last).await {
-      return;
-    }
-    sent += n;
+  if let Err(FilePumpErr::Read(_)) = pump_file_chunks(
+    file,
+    offset,
+    len,
+    || slot.extra.aborted.get(),
+    async |buf: Vec<u8>, n: usize, is_last: bool| {
+      if matches!(
+        send_body(&**shared, slot, &buf[..n], 0, is_last, DATA_FAIR_CNT).await,
+        Ok(SendEnd::Done)
+      ) {
+        Ok(buf)
+      } else {
+        Err(())
+      }
+    },
+  )
+  .await
+  {
+    reset_aborted_stream(shared, slot);
   }
 }
 

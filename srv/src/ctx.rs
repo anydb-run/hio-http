@@ -296,8 +296,11 @@ impl<S> Ctx<S> {
 
   /// Writes `100 Continue` on demand when the request asked for it.
   ///
-  /// Calling this method after pre-checks lets the handler accept the payload
-  /// before pulling chunks. Requests without `Expect: 100-continue`, empty
+  /// Calling this method after pre-checks lets a streaming handler accept the
+  /// payload before pulling chunks when [`crate::SrvCfg::with_stream_body`]
+  /// (`true`) is active. In buffered mode (`stream_body == false`), HTTP/1.1
+  /// sends `100 Continue` eagerly before reading and buffering the request body
+  /// prior to handler dispatch. Requests without `Expect: 100-continue`, empty
   /// bodies, HTTP/2, HTTP/3, or repeated calls treat this as a no-op.
   ///
   /// # Errors

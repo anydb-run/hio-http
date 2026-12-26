@@ -26,6 +26,12 @@ use hio_srv::{Ctx, Response, Router, Server, SrvCfg};
 use hio_tcp::{TcpListener, TcpStream};
 use hio_trait::{AsyncReadRent, DriverCfg, SignalKind, TcpDriver};
 
+#[cfg(unix)]
+#[path = "support/mid_driver.rs"]
+mod mid_driver;
+#[path = "support/ur5_expect_sendfile.rs"]
+mod ur5_expect_sendfile;
+
 type MockExec = Executor<MockDriver, Rc<MockDriver>>;
 type MockSetup = (Rc<MockDriver>, MockExec, NetCore<MockDriver>);
 

@@ -29,7 +29,7 @@ use crate::{
   layer::Service,
   response::{Response, alt_svc_value},
   router::Router,
-  write_file::{SendFileHook, send_file_via_driver},
+  write_file::{SendFileFut, SendFileHook, send_file_via_driver},
 };
 
 /// Default ceiling of one request body.
@@ -80,7 +80,11 @@ pub struct SrvCfg {
   /// Concurrent requests per HTTP/2 or HTTP/3 connection.
   pub max_stream_limit: u32,
   /// When `true`, hands non-empty request bodies to handlers via [`crate::ReqBody`]
-  /// instead of buffering the entire payload on the heap before dispatch.
+  /// instead of buffering the entire payload on the heap before dispatch, and
+  /// defers HTTP/1.1 `Expect: 100-continue` confirmation until [`crate::Ctx::send_continue`]
+  /// or the first [`crate::ReqBody::next_chunk`] pull. When `false`, the full
+  /// body is buffered prior to dispatch and `100 Continue` is sent eagerly
+  /// before reading the payload.
   pub stream_body: bool,
   /// Response compression and request decompression tuning.
   #[cfg(feature = "compress")]
@@ -178,7 +182,12 @@ impl SrvCfg {
     self
   }
 
-  /// Enables bounded streaming request bodies ([`crate::Ctx::take_stream_body`]).
+  /// Enables bounded streaming request bodies ([`crate::Ctx::take_stream_body`])
+  /// and handler-controlled lazy `Expect: 100-continue` confirmation.
+  ///
+  /// When `false` (the default), request bodies are buffered before handler
+  /// dispatch and non-empty HTTP/1.1 `Expect: 100-continue` requests receive
+  /// `100 Continue` eagerly before the body read begins.
   #[inline]
   pub const fn with_stream_body(mut self, enabled: bool) -> Self {
     self.stream_body = enabled;
@@ -361,8 +370,9 @@ impl<D: TcpDriver> Server<D> {
     D: SendFileDriver + FsExtDriver,
     D::RawHandle: 'static,
   {
-    self.send_file =
-      Some(|tcp, file, offset, len| Box::pin(send_file_via_driver::<D>(tcp, file, offset, len)));
+    self.send_file = Some(|tcp, file, offset, len| {
+      SendFileFut::new(send_file_via_driver::<D>(tcp, file, offset, len))
+    });
     self
   }
 

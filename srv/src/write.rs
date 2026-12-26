@@ -2,7 +2,7 @@
 
 use core::future::pending;
 
-use hio_buf::{IoPair, LocalBuf, LocalBufMut, WriteRentExt};
+use hio_buf::{IoBufExt, IoPair, LocalBuf, LocalBufMut, WriteRentExt};
 use hio_exec::{Either, select};
 use hio_http_base::grammar::{has_bad_field_ctl, is_hop_field, is_token};
 use hio_sync::mpsc::Receiver;
@@ -16,7 +16,7 @@ use crate::{
   error::{Result, SrvError},
   http::{HeaderLi, RespCompress, StatusCode, Version, clamp_status, drop_invalid_field},
   response::{Body, Response},
-  write_file::{FILE_CHUNK_SIZE, FileWriteIo, read_file_chunk},
+  write_file::{FilePumpErr, FileWriteIo, check_file_range, pump_file_chunks},
 };
 
 /// Framing decision of one response.
@@ -115,9 +115,7 @@ pub(crate) async fn write_response<S: FileWriteIo>(
       Ok(keep)
     }
     Body::File { file, offset, len } => {
-      if offset.checked_add(len).is_none() {
-        return Err(SrvError::Io(IoError::new(ErrorKind::InvalidInput)));
-      }
+      check_file_range(offset, len)?;
       let bodyless = meta.is_head || status.is_bodyless();
       let head = encode_head(
         status,
@@ -138,16 +136,26 @@ pub(crate) async fn write_response<S: FileWriteIo>(
       if io.try_send_file(&file, offset, len).await? {
         return Ok(keep);
       }
-      let mut sent = 0u64;
-      while sent < len {
-        let want = (len - sent).min(FILE_CHUNK_SIZE as u64) as usize;
-        let chunk = read_file_chunk(&file, offset + sent, want)?;
-        let n = chunk.len() as u64;
-        let (res, _) = io.write_all(chunk).await;
-        res.map_err(SrvError::Io)?;
-        sent += n;
+      match pump_file_chunks(
+        &file,
+        offset,
+        len,
+        || false,
+        async |buf: Vec<u8>, n: usize, _is_last: bool| {
+          let Ok(slice) = buf.try_slice(0..n) else {
+            return Err(SrvError::Io(IoError::new(ErrorKind::InvalidInput)));
+          };
+          let (res, slice) = io.write_all(slice).await;
+          let buf = slice.into_inner();
+          res.map_err(SrvError::Io)?;
+          Ok(buf)
+        },
+      )
+      .await
+      {
+        Ok(()) | Err(FilePumpErr::Stopped) => Ok(keep),
+        Err(FilePumpErr::Read(err) | FilePumpErr::Write(err)) => Err(err),
       }
-      Ok(keep)
     }
     Body::Stream(body) => {
       if body.deferred {
