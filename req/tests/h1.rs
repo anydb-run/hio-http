@@ -628,7 +628,10 @@ fn frame_too_large_reuses_the_shared_framing_text() {
 fn zero_read_chunk_still_makes_progress() {
   let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
   let mut conn = H1Conn::with_cfg(MockIo::new(raw, 64), H1Cfg::new().with_read_chunk(0));
-  assert!(block_on(conn.read_head(false)).is_ok());
+  let head = block_on(conn.read_head(false)).expect("zero read chunk head");
+  assert_eq!(head.status(), 200);
+  assert_eq!(head.header("content-length"), Some("0"));
+  assert_eq!(head.body_mode(), BodyMode::Empty);
 }
 
 #[test]
