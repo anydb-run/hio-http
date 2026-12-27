@@ -97,3 +97,97 @@ fn shutdown_wins_over_the_accept_backoff() {
     );
   });
 }
+
+#[test]
+fn ul1_33_shutdown_drains_a_preaccepted_request_until_sealed() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let (listener, addr) = listen(&driver);
+    let mut client = connect(&driver, addr).await;
+    let mut queued = Some(listener.accept().await.expect("accept before shutdown"));
+    client
+      .send(b"GET /pending HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+      .await;
+    let flag = ShutdownFlag::new();
+    flag.set();
+    let app = Router::new().get("/pending", || async { Response::ok("queued") });
+    let srv = Server::with_listener(listener)
+      .cfg(SrvCfg::new().with_drain_timeout(Duration::from_millis(50)))
+      .with_shutdown_flag(flag);
+    let mut calls = 0;
+    srv
+      .serve_with_accept(app, async |_, draining| {
+        assert!(draining, "shutdown must not accept new connections");
+        calls += 1;
+        Ok(queued.take())
+      })
+      .await
+      .expect("drain handed-off socket");
+    assert_eq!(calls, 2, "take one socket and seal the source");
+    let reply = client.recv_response().await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, b"queued");
+  });
+}
+
+#[test]
+fn ul1_33_shutdown_returns_a_handoff_failure() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let (listener, _addr) = listen(&driver);
+    let app = Router::new().get("/pending", || async { Response::ok("queued") });
+    let flag = ShutdownFlag::new();
+    flag.set();
+    let err = Server::with_listener(listener)
+      .with_shutdown_flag(flag)
+      .serve_with_accept(app, async |_, draining| {
+        assert!(draining);
+        Err(ErrorKind::PermissionDenied.into())
+      })
+      .await
+      .expect_err("failure to take a queued socket must reach the caller");
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+  });
+}
+
+#[test]
+fn ul1_33_continuously_ready_handoffs_obey_the_original_drain_deadline() {
+  const SOCKETS: usize = 8;
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  let ctx = exec.ctx();
+  exec.block_on(async move {
+    let (listener, addr) = listen(&driver);
+    let mut clients = Vec::with_capacity(SOCKETS);
+    let mut queued = Vec::with_capacity(SOCKETS);
+    for _ in 0..SOCKETS {
+      clients.push(connect(&driver, addr).await);
+      queued.push(listener.accept().await.expect("preaccept"));
+    }
+    let flag = ShutdownFlag::new();
+    flag.set();
+    let app = Router::new().get("/pending", || async { Response::ok("queued") });
+    let srv = Server::with_listener(listener)
+      .cfg(SrvCfg::new().with_drain_timeout(Duration::from_millis(2)))
+      .with_shutdown_flag(flag);
+    srv
+      .serve_with_accept(app, async |_, draining| {
+        assert!(draining);
+        // Simulate time spent adopting a socket without ever yielding here.
+        // The finite queue lets the test finish even if the deadline is ignored.
+        driver.advance_clock(Duration::from_millis(1));
+        let _ = ctx.advance_time(driver.now_ns());
+        Ok(queued.pop())
+      })
+      .await
+      .expect("bounded drain");
+    assert_eq!(
+      SOCKETS - queued.len(),
+      2,
+      "deadline must include the first batch"
+    );
+    drop(clients);
+  });
+}

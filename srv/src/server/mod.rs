@@ -11,11 +11,11 @@ mod conn;
 use core::{net::SocketAddr, pin::pin, time::Duration};
 use std::rc::Rc;
 
-use hio_exec::{Either, select, spawn_local, timeout};
+use hio_exec::{Either, now_ns, select, spawn_local, timeout_at, yield_now};
 use hio_net::{NetCore, ToSockAddr};
 use hio_signal::ShutdownFlag;
 use hio_sync::{Gate, GateGuardOwned, Notify};
-use hio_tcp::TcpListener;
+use hio_tcp::{TcpListener, TcpStream};
 #[cfg(feature = "tls")]
 use hio_tls::TlsAcceptor;
 use hio_trait::{AsKtlsFd, FsExtDriver, IoResult, SendFileDriver, SignalDriver, TcpDriver};
@@ -48,6 +48,9 @@ pub const DEFAULT_MAX_STREAM_LIMIT: u32 = 128;
 pub const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Log target for connection-level timeouts and framing diagnostics.
 pub(crate) const CONN_TARGET: &str = "hio_srv::conn";
+
+/// Allow one queued handoff and one racing sender before polling the deadline.
+const DRAIN_HANDOFF_BATCH: usize = 2;
 
 /// Server tuning.
 #[derive(Debug, Clone, Copy)]
@@ -410,10 +413,34 @@ impl<D: TcpDriver> Server<D> {
     S: 'static,
     C: Service<S> + 'static,
   {
+    self.serve_with_accept(router, accept_tcp).await
+  }
+
+  /// Serves connections obtained from a custom, cancellation-safe accept operation.
+  /// The boolean is true during drain. At that point return only connections
+  /// already dequeued from the kernel, then `None` when the source is sealed.
+  /// The returned stream must already belong to the listener's core. Shutdown,
+  /// connection admission, protocol handling, and draining follow [`Self::serve`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an unrecoverable accept failure.
+  pub async fn serve_with_accept<S, C, A>(
+    self,
+    router: Router<S, C>,
+    accept_next: A,
+  ) -> IoResult<()>
+  where
+    D: SignalDriver,
+    D::Sock: AsKtlsFd,
+    S: 'static,
+    C: Service<S> + 'static,
+    A: AsyncFnMut(&TcpListener<D>, bool) -> IoResult<Option<(TcpStream<D>, SocketAddr)>>,
+  {
     let notify = Rc::new(Notify::new());
     let arm_signals = self.shutdown.is_some();
     let app = App::new(router, self.cfg.max_request);
-    self.serve_shared(app, notify, arm_signals).await
+    self.serve_from(app, notify, arm_signals, accept_next).await
   }
 
   /// Serves a router already shared with another listener.
@@ -421,6 +448,7 @@ impl<D: TcpDriver> Server<D> {
   /// The dual-stack HTTP/3 entry point uses this so the TCP loop and the QUIC
   /// loop dispatch into exactly one router value and one shutdown notifier: a
   /// signal that stops the TCP loop wakes the HTTP/3 accept loop at once.
+  #[cfg(feature = "h3")]
   pub(crate) async fn serve_shared<S, C>(
     self,
     router: Rc<App<S, C>>,
@@ -432,6 +460,25 @@ impl<D: TcpDriver> Server<D> {
     D::Sock: AsKtlsFd,
     S: 'static,
     C: Service<S> + 'static,
+  {
+    self
+      .serve_from(router, notify, arm_signals, accept_tcp)
+      .await
+  }
+
+  async fn serve_from<S, C, A>(
+    self,
+    router: Rc<App<S, C>>,
+    notify: Rc<Notify>,
+    arm_signals: bool,
+    mut accept_next: A,
+  ) -> IoResult<()>
+  where
+    D: SignalDriver,
+    D::Sock: AsKtlsFd,
+    S: 'static,
+    C: Service<S> + 'static,
+    A: AsyncFnMut(&TcpListener<D>, bool) -> IoResult<Option<(TcpStream<D>, SocketAddr)>>,
   {
     let listener = self.listener;
     let cfg = self.cfg;
@@ -452,49 +499,52 @@ impl<D: TcpDriver> Server<D> {
       })
     });
 
+    let dispatch = |stream, peer| {
+      // A connection returned by `accept` belongs to this instance even
+      // when the stop boundary lands right here. Its first request is
+      // always served, so a listener handover cannot reset a peer the
+      // kernel already dequeued. Connections still held by a multishot
+      // accept queue are not covered here; they close with the listener
+      // once the loop exits, which is why the handover completes before
+      // the old instance trips the latch.
+      let Ok(guard) = gate.enter_owned() else {
+        return false;
+      };
+      let env = ConnEnv {
+        router: Rc::clone(&router),
+        cfg,
+        flag: flag.clone(),
+        notify: Rc::clone(&notify),
+        alt_svc,
+        send_file,
+      };
+      #[cfg(feature = "tls")]
+      let tls = tls.clone();
+      spawn_local(async move {
+        let _guard = guard;
+        #[cfg(feature = "tls")]
+        let _ = serve_one(stream, peer, env, tls).await;
+        #[cfg(not(feature = "tls"))]
+        let _ = serve_one(stream, peer, env).await;
+      })
+      .detach();
+      true
+    };
+
     // One latch future lives for the whole accept loop so a pending signal or
     // manual shutdown wake is never cancelled when a connection arrives.
     let mut shutdown = pin!(wait_shutdown(flag.clone(), Rc::clone(&notify)));
-    let accept = loop {
+    let mut accept = loop {
       if flag.as_ref().is_some_and(|flag| flag.hit()) {
         break Ok(());
       }
-      match select(listener.accept(), shutdown.as_mut()).await {
-        Either::Left(Ok((stream, peer))) => {
-          // A connection returned by `accept` belongs to this instance even
-          // when the stop boundary lands right here. Its first request is
-          // always served, so a listener handover cannot reset a peer the
-          // kernel already dequeued. Connections still held by a multishot
-          // accept queue are not covered here; they close with the listener
-          // once the loop exits, which is why the handover completes before
-          // the old instance trips the latch.
-          let stopping = flag.as_ref().is_some_and(|flag| flag.hit());
-          let Ok(guard) = gate.enter_owned() else {
-            drop(stream);
-            break Ok(());
-          };
-          let env = ConnEnv {
-            router: Rc::clone(&router),
-            cfg,
-            flag: flag.clone(),
-            notify: Rc::clone(&notify),
-            alt_svc,
-            send_file,
-          };
-          #[cfg(feature = "tls")]
-          let tls = tls.clone();
-          spawn_local(async move {
-            let _guard = guard;
-            #[cfg(feature = "tls")]
-            let _ = serve_one(stream, peer, env, tls).await;
-            #[cfg(not(feature = "tls"))]
-            let _ = serve_one(stream, peer, env).await;
-          })
-          .detach();
-          if stopping {
+      match select(accept_next(&listener, false), shutdown.as_mut()).await {
+        Either::Left(Ok(Some((stream, peer)))) => {
+          if !dispatch(stream, peer) || flag.as_ref().is_some_and(|flag| flag.hit()) {
             break Ok(());
           }
         }
+        Either::Left(Ok(None)) => break Ok(()),
         Either::Left(Err(err)) => {
           // A connection lost during accept and descriptor or buffer pressure
           // leave the listener valid. Wait out the backoff beside the stop
@@ -514,8 +564,49 @@ impl<D: TcpDriver> Server<D> {
     if let Some(Ok(watch)) = watch {
       watch.abort();
     }
-    let _ = timeout(cfg.drain_timeout, gate.close()).await;
+    // Socket handoffs and request completion share one shutdown budget.
+    let deadline = now_ns().saturating_add(dur_to_ns(cfg.drain_timeout));
+    let _ = timeout_at(deadline, async {
+      let mut dispatched = 0;
+      loop {
+        match accept_next(&listener, true).await {
+          Ok(Some((stream, peer))) => {
+            if !dispatch(stream, peer) {
+              break;
+            }
+            // A continuously ready source would otherwise keep the timer and
+            // newly spawned request handlers from ever being polled.
+            dispatched += 1;
+            if dispatched == DRAIN_HANDOFF_BATCH {
+              dispatched = 0;
+              yield_now().await;
+            }
+          }
+          Ok(None) => break,
+          Err(err) => {
+            if accept.is_ok() {
+              accept = Err(err);
+            }
+            break;
+          }
+        }
+      }
+      drop(accept_next);
+      gate.close().await;
+    })
+    .await;
     accept
+  }
+}
+
+async fn accept_tcp<D: TcpDriver>(
+  listener: &TcpListener<D>,
+  draining: bool,
+) -> IoResult<Option<(TcpStream<D>, SocketAddr)>> {
+  if draining {
+    Ok(None)
+  } else {
+    listener.accept().await.map(Some)
   }
 }
 
