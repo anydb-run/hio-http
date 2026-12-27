@@ -4563,3 +4563,113 @@ i2JcwUcmudRoQe6IOXxz_Q `frame`：`Frame` 與 `FrameReader`、`read_frame`、`rea
 SUDpfFWcBTw6zG8DhywXHQ `hpack`：`HpackEncoder`、`HpackDecoder`、`DecodedBlock`、`HpackField`、`HpackError`、`MAX_DYNAMIC_TABLE_SIZE` 與 `ENTRY_OVERHEAD`，拖尾段校驗 `trailer_ok`，Huffman 編解碼由 `hio_http_base` 重新匯出：`huffman_encode`、`huffman_encode_into`、`huffman_len`、`huffman_decode`。
 lq1Wi0q8bsfhodfouz1j0A `gate`：`Gate::new`、`ver`、`bump` 與 `wait`。
 KzmWFcpd6jFo0uMjx8IEEw `mux`：客戶端與伺服器端共用的連線多路複用狀態機（`conn::{Conn, Slot, Role, Fail}`）、接收視窗與信用計量（`flow::{ConnFlow, StreamFlow}`）、流識別空間（`id::StreamId`）、出站幀佇列（`out::{Out, MAX_PENDING_CTRL}`）、批次寫出任務（`pump::{Writer, write_pump}`，支援 `Unsupported` 自動順序回退）與流控正文傳送（`send::{Env, SendSlot, SendEnd, send_body}`）。
+$w66G9O1fPcBYU0L2B99YnQ
+Gx3_Svpiz_YIVErkQGisvA [![license](https://img.shields.io/badge/license-MulanPSL--2.0-blue.svg)](https://license.coscl.org.cn/MulanPSL2)
+Bhquk9kJQPW27W6uHvxrlg [![English](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/en.svg)](https://atomgit.com/anydb/hio-http/blob/main/h2/README.md) [![简体中文](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/zh.svg)](https://atomgit.com/anydb/hio-http/blob/main/h2/i18n/zh/README.md)
+1r0XitStDSyD4IvbZNdKnQ # hio_h2
+t87MtGhDVrSLfBj6b3XGbw hio 客户端与服务端共用的 HTTP/2 线格式原语。
+GOJzbSlHlg3g1NIjORzcqA 它把双方必须保持一致的部分放在一起：RFC 7541 HPACK、RFC 9113 帧编解码，以及单核上的代次广播门。缓冲区统一使用 `hio_buf::LocalBuf`，解码出的字段与帧载荷指向传输读取窗口，不再复制。模块相互独立，调用方只引入需要的部分。
+_80e2-l1a72VuFQgP6SQvA # 核心特点
+KdojBhnqOnwQ8yHsyKHHyw HPACK 静态表在编译期生成，常用字段编码只需一次查表匹配，不扫描、不分配。
+rRUFnSMXALpKtnhEmLxCHA Huffman 表来自 `hio_http_base`；解码用 12 位快表一次解出一到两个符号，长码回退到规范逐位解码；填充位、内嵌 EOS 与展开上限都会被校验。
+gEZECtz3a45U-IFTPHv7lA 动态表把条目字节集中在一个 `LocalBufMut` 里，只为描述符维护环形索引；名称哈希链让精确匹配和仅名称匹配都只需一次遍历。
+rI8zXSpBPtxWZH6nWBoIHA 解码器即使超过调用方上限也会消费完整头部块，保证共享动态表与对端同步；超限只让对应流失败。
+I9ArtLtoyZM54Bc8-1o34A 帧读取器复用同一个读取窗口，完整帧直接切分为窗口视图，小帧不增加读取次数，也不单独分配。
+6yJ47Opz2BAXtNL7TBxIlQ 代次广播门用 `Cell<u64>` 记录代数；等待者先取代数再注册，检查与注册之间发生的状态变化不会丢失唤醒。
+SjT710TryG1SblsU3FDI6A 每次等待持有独立节点，共享同一任务唤醒器的多个等待不会互相唤醒或取消。
+dt0cQC1D8b-SMe4yt8Rw2g 只依赖 `hio_buf`、`hio_sync` 与 `hio_trait`，不绑定具体传输或事件循环。
+BToVobQvOJ2eIicmbQg8UA # 使用
+vnH2itc9G4UjCe6PlE_JvQ 三个模块可以单独引入。读取一帧：
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+iZ4i48sDmJdgy-pxn5gygA use hio_h2::frame::{FrameReader, read_frame};
+vj8U0hvm1qmfmxtMj8-KLw let mut reader = FrameReader::new();
+c9zlaXyiSipienpwB9rJBw // rx 是任意 AsyncReadRent 传输。
+Ywv5RmgiJy8XRQntGTAlTg while let Some(frame) = read_frame(&mut rx, &mut reader).await? {
+dp4j7NhA1HiKpORvgaMVNw // frame.kind、frame.flag、frame.id 与 frame.payload
+j9puHgaNvpb1sY_XsgqlVw ```
+tzXGaI1k3cWGC3K05E2gyw 解码请求头块：
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+hOUmaXDwSpqV1y-x2OZLUg use hio_h2::hpack::HpackDecoder;
+LUbm-o_6Qagq3EhiEwb1bA // raw 是完整的头部块 LocalBuf。
+MsTkt1GIlbPfLtRr4crwDg let mut dec = HpackDecoder::new();
+68f5Clhnz_a8UrnoyG592Q // max_list_size 即 RFC 9113 6.5.2 的 header list size。
+z95J0mAsqUhwKX3IAo9-pg let decoded = dec.decode_buf(&raw, max_list_size, max_header_cnt)?;
+_hVOsbz4bgQfW0fDNRfiTQ if !decoded.oversize {
+llNppWJGkI_HsDuiaI17jQ for field in &decoded.field_li {
+zAJ5GZ61VHkzh1Y8g4ZB6g // field.name 与 field.val 是 LocalBuf 视图。
+j9puHgaNvpb1sY_XsgqlVw ```
+MIaXqNu1HyCwkpwy_E9IFw 编码一个字段：
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+Vz1dI3jSD-u8YWyJP6XQpA use hio_h2::hpack::HpackEncoder;
+yikJSE3Sn3ZKNk84a_ERzw let mut enc = HpackEncoder::new();
+2TdYX0xOinJCJhpZGewCxQ let buf = enc.encode_header_buf("content-type", "text/plain");
+j9puHgaNvpb1sY_XsgqlVw ```
+ENPVTHoYD8Uo28rRwK6Vcw 等待共享状态变化：
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+c8dRgWYnSHlET7qc-iTM4w use hio_h2::gate::Gate;
+pCuCl8aC-sj3K4LXo6xFZg let gate = Gate::new();
+etb97GN3h2_wtJJnVFnBhA let seen = gate.ver();
+tucDpQyDWuTT6vh_ND8fDw if !ready() {
+KffP_7NhsZlBBfugUHm0xg gate.wait(seen).await;
+j9puHgaNvpb1sY_XsgqlVw ```
+chuYXfB1PfdE_QTkVw4REw # 接口
+i2JcwUcmudRoQe6IOXxz_Q `frame`：`Frame` 与 `FrameReader`，`read_frame`、`read_frame_bounded`、`body_range`、`read_u32`、`frame_buf`、`head_buf`、`data_head`、`goaway_payload`、`setting_frame`，以及帧类型、标志、错误码、设置标识与尺寸常量。
+4Iz3cOUni698HcROXmQHeg `head`：`PendingHead`、`HeadFragErr` 与 `MAX_EMPTY_FRAG`，按字节上限与空帧预算增量拼接跨 `CONTINUATION` 头部块。
+SUDpfFWcBTw6zG8DhywXHQ `hpack`：`HpackEncoder`、`HpackDecoder`、`DecodedBlock`、`HpackField`、`HpackError`、`MAX_DYNAMIC_TABLE_SIZE` 与 `ENTRY_OVERHEAD`，拖尾段校验 `trailer_ok`，Huffman 编解码由 `hio_http_base` 重导出：`huffman_encode`、`huffman_encode_into`、`huffman_len`、`huffman_decode`。
+lq1Wi0q8bsfhodfouz1j0A `gate`：`Gate::new`、`ver`、`bump` 与 `wait`。
+KzmWFcpd6jFo0uMjx8IEEw `mux`：客户端与服务端共用的连接多路复用状态机（`conn::{Conn, Slot, Role, Fail}`）、接收窗口与信用计量（`flow::{ConnFlow, StreamFlow}`）、流标识空间（`id::StreamId`）、出站帧队列（`out::{Out, MAX_PENDING_CTRL}`）、批量写出任务（`pump::{Writer, write_pump}`，支持 `Unsupported` 自动顺序回退）与流控正文发送（`send::{Env, SendSlot, SendEnd, send_body}`）。
+@README.md/en/w66G9O1fPcBYU0L2B99YnQ
+Gx3_Svpiz_YIVErkQGisvA [![license](https://img.shields.io/badge/license-MulanPSL--2.0-blue.svg)](https://license.coscl.org.cn/MulanPSL2)
+Bhquk9kJQPW27W6uHvxrlg [![English](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/en.svg)](https://atomgit.com/anydb/hio-http/blob/main/h2/README.md) [![Simplified Chinese](https://fastly.jsdelivr.net/npm/@i18n.site/svg@2.2.2/zh.svg)](https://atomgit.com/anydb/hio-http/blob/main/h2/i18n/zh/README.md)
+1r0XitStDSyD4IvbZNdKnQ # hio_h2
+t87MtGhDVrSLfBj6b3XGbw hio's shared HTTP/2 wire-format primitives for clients and servers.
+GOJzbSlHlg3g1NIjORzcqA It groups together the parts that both sides must keep consistent: RFC 7541 HPACK, RFC 9113 frame encoding/decoding, and generation-based broadcast gates on a single core. Buffers uniformly use `hio_buf::LocalBuf`; decoded fields and frame payloads point directly into the transport read window with no extra copying. Modules are independent, and callers import only what they need.
+_80e2-l1a72VuFQgP6SQvA # Core Features
+KdojBhnqOnwQ8yHsyKHHyw HPACK's static table is generated at compile time. Encoding common fields requires a single lookup match, with no scanning or allocation.
+rRUFnSMXALpKtnhEmLxCHA The Huffman table comes from `hio_http_base`; decoding uses a 12-bit fast table to resolve one or two symbols at a time, with long codes falling back to canonical bit-by-bit decoding; padding bits, embedded EOS, and expansion limits are all validated.
+gEZECtz3a45U-IFTPHv7lA The dynamic table stores entry bytes in a single `LocalBufMut`, maintaining a ring index for descriptors only. Name hash chains ensure both exact matches and name-only matches require a single traversal.
+rI8zXSpBPtxWZH6nWBoIHA Even when the caller's limit is exceeded, the decoder consumes the entire header block to keep the shared dynamic table in sync with the peer; exceeding the limit only causes the corresponding stream to fail.
+I9ArtLtoyZM54Bc8-1o34A The frame reader reuses the same read window. Complete frames are sliced directly into window views, so small frames do not increase the number of reads or require separate allocations.
+6yJ47Opz2BAXtNL7TBxIlQ The generation-based broadcast gate uses `Cell<u64>` to track generations. Waiters first replace the generation value and then register; any state changes that occur between the check and the registration will not miss a wakeup.
+SjT710TryG1SblsU3FDI6A Each wait holds an independent node, so multiple waits sharing the same task wakeup notifier do not wake or cancel one another.
+dt0cQC1D8b-SMe4yt8Rw2g Depends only on `hio_buf`, `hio_sync`, and `hio_trait`, with no binding to a specific transport or event loop.
+BToVobQvOJ2eIicmbQg8UA # Usage
+vnH2itc9G4UjCe6PlE_JvQ The three modules can be imported independently. To read a frame:
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+iZ4i48sDmJdgy-pxn5gygA use hio_h2::frame::{FrameReader, read_frame};
+vj8U0hvm1qmfmxtMj8-KLw let mut reader = FrameReader::new();
+c9zlaXyiSipienpwB9rJBw // rx is any AsyncReadRent transport.
+Ywv5RmgiJy8XRQntGTAlTg while let Some(frame) = read_frame(&mut rx, &mut reader).await? {
+dp4j7NhA1HiKpORvgaMVNw // frame.kind, frame.flag, frame.id, and frame.payload
+j9puHgaNvpb1sY_XsgqlVw ```
+tzXGaI1k3cWGC3K05E2gyw To decode a request header block:
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+hOUmaXDwSpqV1y-x2OZLUg use hio_h2::hpack::HpackDecoder;
+LUbm-o_6Qagq3EhiEwb1bA // raw is a complete header-block LocalBuf.
+MsTkt1GIlbPfLtRr4crwDg let mut dec = HpackDecoder::new();
+68f5Clhnz_a8UrnoyG592Q // max_list_size is the header list size in RFC 9113 6.5.2.
+z95J0mAsqUhwKX3IAo9-pg let decoded = dec.decode_buf(&raw, max_list_size, max_header_cnt)?;
+_hVOsbz4bgQfW0fDNRfiTQ if !decoded.oversize {
+llNppWJGkI_HsDuiaI17jQ for field in &decoded.field_li {
+zAJ5GZ61VHkzh1Y8g4ZB6g // field.name and field.val are LocalBuf views.
+j9puHgaNvpb1sY_XsgqlVw ```
+MIaXqNu1HyCwkpwy_E9IFw To encode a field:
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+Vz1dI3jSD-u8YWyJP6XQpA use hio_h2::hpack::HpackEncoder;
+yikJSE3Sn3ZKNk84a_ERzw let mut enc = HpackEncoder::new();
+2TdYX0xOinJCJhpZGewCxQ let buf = enc.encode_header_buf("content-type", "text/plain");
+j9puHgaNvpb1sY_XsgqlVw ```
+ENPVTHoYD8Uo28rRwK6Vcw To wait for a shared-state change:
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+c8dRgWYnSHlET7qc-iTM4w use hio_h2::gate::Gate;
+pCuCl8aC-sj3K4LXo6xFZg let gate = Gate::new();
+etb97GN3h2_wtJJnVFnBhA let seen = gate.ver();
+tucDpQyDWuTT6vh_ND8fDw if !ready() {
+KffP_7NhsZlBBfugUHm0xg gate.wait(seen).await;
+j9puHgaNvpb1sY_XsgqlVw ```
+chuYXfB1PfdE_QTkVw4REw # Interfaces
+i2JcwUcmudRoQe6IOXxz_Q `frame`: `Frame` and `FrameReader`, `read_frame`, `read_frame_bounded`, `body_range`, `read_u32`, `frame_buf`, `head_buf`, `data_head`, `goaway_payload`, `setting_frame`, as well as frame types, flags, error codes, setting identifiers, and size constants.
+4Iz3cOUni698HcROXmQHeg `head`: `PendingHead`, `HeadFragErr`, and `MAX_EMPTY_FRAG` — incremental assembly of cross-`CONTINUATION` header blocks by byte limit and empty-frame budget.
+SUDpfFWcBTw6zG8DhywXHQ `hpack`: `HpackEncoder`, `HpackDecoder`, `DecodedBlock`, `HpackField`, `HpackError`, `MAX_DYNAMIC_TABLE_SIZE` and `ENTRY_OVERHEAD`, trailer validation `trailer_ok`, Huffman encoding/decoding is re-exported from `hio_http_base`: `huffman_encode`, `huffman_encode_into`, `huffman_len`, `huffman_decode`.
+lq1Wi0q8bsfhodfouz1j0A `gate`: `Gate::new`, `ver`, `bump`, and `wait`.
+KzmWFcpd6jFo0uMjx8IEEw `mux`: the connection multiplexing state machine shared by client and server (`conn::{Conn, Slot, Role, Fail}`), receive window and credit accounting (`flow::{ConnFlow, StreamFlow}`), stream identifier space (`id::StreamId`), outbound frame queue (`out::{Out, MAX_PENDING_CTRL}`), batch write tasks (`pump::{Writer, write_pump, COALESCE_MAX_BYTES}`, direct single-buffer writes, contiguous scratch coalescing for small multi-chunk batches, and `write_vec_all` for larger zero-copy payloads), and flow-controlled body sending (`send::{Env, SendSlot, SendEnd, send_body}`).
