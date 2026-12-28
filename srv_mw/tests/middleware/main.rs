@@ -1,45 +1,45 @@
 //! End-to-end behaviour of the generic middleware.
 
-use core::{
+pub(crate) use core::{
   cell::{Cell, RefCell},
   net::IpAddr,
   time::Duration,
 };
-use std::{rc::Rc, sync::OnceLock};
+pub(crate) use std::{rc::Rc, sync::OnceLock};
 
-use hio_buf::LocalBuf;
-use hio_exec::{Executor, sleep, spawn_local, yield_now};
-use hio_http_base::vocab::{Method, StatusCode};
-use hio_mock::MockDriver;
-use hio_signal::ShutdownFlag;
-use hio_srv::{
+pub(crate) use hio_buf::LocalBuf;
+pub(crate) use hio_exec::{Executor, sleep, spawn_local, yield_now};
+pub(crate) use hio_http_base::vocab::{Method, StatusCode};
+pub(crate) use hio_mock::MockDriver;
+pub(crate) use hio_signal::ShutdownFlag;
+pub(crate) use hio_srv::{
   Ctx, HeaderLi, Layer, Response, Router, Server, Service, SrvCfg, StreamBody, Version,
 };
-use hio_srv_mw::{BodyLimit, Cors, CorsOrigin, DurFmt, RealIp, TraceLog, real_ip_of};
-use hio_test_http::{Resp, connect, listen, request, request_once, run_once};
-use hio_trait::DriverCfg;
-use log::{Level, LevelFilter, Log, Metadata, Record, kv::Key};
+pub(crate) use hio_srv_mw::{BodyLimit, Cors, CorsOrigin, DurFmt, RealIp, TraceLog, real_ip_of};
+pub(crate) use hio_test_http::{Resp, connect, listen, request, request_once, run_once};
+pub(crate) use hio_trait::DriverCfg;
+pub(crate) use log::{Level, LevelFilter, Log, Metadata, Record, kv::Key};
 
 thread_local! {
   /// Records written through the test logger on this core.
-  static LOG_CNT: Cell<usize> = const { Cell::new(0) };
+  pub(crate) static LOG_CNT: Cell<usize> = const { Cell::new(0) };
   /// Body of the last record written on this core.
-  static LOG_MSG: RefCell<String> = const { RefCell::new(String::new()) };
+  pub(crate) static LOG_MSG: RefCell<String> = const { RefCell::new(String::new()) };
   /// Level of the last record written on this core.
-  static LOG_LVL: Cell<Option<Level>> = const { Cell::new(None) };
+  pub(crate) static LOG_LVL: Cell<Option<Level>> = const { Cell::new(None) };
   /// Byte count kv of the last record written on this core.
-  static LOG_BYTE: Cell<Option<u64>> = const { Cell::new(None) };
+  pub(crate) static LOG_BYTE: Cell<Option<u64>> = const { Cell::new(None) };
   /// Stream outcome kv of the last record written on this core.
-  static LOG_OUTCOME: RefCell<Option<String>> = const { RefCell::new(None) };
+  pub(crate) static LOG_OUTCOME: RefCell<Option<String>> = const { RefCell::new(None) };
   /// Highest level this thread captures; `None` leaves the thread unarmed.
-  static LOG_MAX: Cell<Option<Level>> = const { Cell::new(None) };
+  pub(crate) static LOG_MAX: Cell<Option<Level>> = const { Cell::new(None) };
 }
 
 /// Ensures the test logger is installed once per process.
-static LOG_INIT: OnceLock<()> = OnceLock::new();
+pub(crate) static LOG_INIT: OnceLock<()> = OnceLock::new();
 
 /// Routes every `log` record into the thread-local counters.
-struct TestLogger;
+pub(crate) struct TestLogger;
 
 impl Log for TestLogger {
   fn enabled(&self, meta: &Metadata<'_>) -> bool {
@@ -76,7 +76,7 @@ impl Log for TestLogger {
 /// `LevelFilter::Off` leaves only this thread unarmed: the process-wide cap
 /// stays at [`LevelFilter::Trace`] and the logger arbitrates the per-thread
 /// level through [`TestLogger::enabled`].
-fn init_test_logger(filter: LevelFilter) {
+pub(crate) fn init_test_logger(filter: LevelFilter) {
   LOG_INIT.get_or_init(|| {
     log::set_logger(&TestLogger).expect("test logger installs once");
     // Never lower the global cap: the logger filters per thread instead, so no
@@ -92,7 +92,7 @@ fn init_test_logger(filter: LevelFilter) {
 }
 
 /// Handler echoing the resolved client IP.
-async fn echo_ip(ctx: Ctx<()>) -> String {
+pub(crate) async fn echo_ip(ctx: Ctx<()>) -> String {
   real_ip_of(&ctx).to_string()
 }
 
@@ -357,10 +357,10 @@ fn real_ip_untrusted_ignores_headers() {
 }
 
 /// Layer that injects a fixed client IP through the typed entry point.
-struct FixedIp(IpAddr);
+pub(crate) struct FixedIp(IpAddr);
 
 /// Service produced by [`FixedIp`].
-struct FixedIpSvc<C>(C, IpAddr);
+pub(crate) struct FixedIpSvc<C>(C, IpAddr);
 
 impl<C> Layer<C> for FixedIp {
   type Service = FixedIpSvc<C>;
@@ -715,339 +715,4 @@ fn body_limit_rejects_oversized_body() {
   assert_eq!(resp.body, b"ok");
 }
 
-#[test]
-fn trace_log_counts_only_when_enabled() {
-  let app = || {
-    Router::new()
-      .get("/hi", || async { "ok" })
-      .layer(TraceLog::new())
-  };
-
-  // A disabled target measures nothing.
-  init_test_logger(LevelFilter::Off);
-  let resp = run_once(app(), &request("GET", "/hi", "x", &[], &[]));
-  assert_eq!(resp.status, 200);
-  assert_eq!(LOG_CNT.with(Cell::get), 0);
-
-  // An enabled target writes exactly one line per request.
-  init_test_logger(LevelFilter::Info);
-  let resp = run_once(app(), &request("GET", "/hi", "x", &[], &[]));
-  assert_eq!(resp.status, 200);
-  assert_eq!(LOG_CNT.with(Cell::get), 1);
-  let msg = LOG_MSG.with(|msg| msg.borrow().clone());
-  assert!(msg.starts_with("GET /hi 200 127.0.0.1 "), "message: {msg}");
-}
-
-#[test]
-fn trace_log_records_real_ip_and_stream_completion() {
-  init_test_logger(LevelFilter::Info);
-  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
-  let exec = Executor::with_driver_clock(Rc::clone(&driver));
-  exec.block_on(async move {
-    let app = || {
-      Router::new()
-        .get("/stream", || async {
-          let (tx, body) = StreamBody::channel(4);
-          spawn_local(async move {
-            sleep(Duration::from_millis(5)).await;
-            tx.set_status(StatusCode::CREATED);
-            let _ = tx.release_head();
-            let _ = tx.send(LocalBuf::from_static(b"hello")).await;
-            // The trace log must still be deferred while the stream is open.
-            assert_eq!(LOG_CNT.with(Cell::get), 0);
-            let _ = tx.send(LocalBuf::from_static(b"world")).await;
-          })
-          .detach();
-          Response::stream_deferred(body)
-        })
-        .layer(TraceLog::new())
-        .layer(RealIp::new().trusted())
-    };
-    let resp = request_once(
-      &driver,
-      app(),
-      &request("GET", "/stream", "x", &[("x-real-ip", "203.0.113.9")], &[]),
-    )
-    .await;
-    assert_eq!(resp.status, 201);
-    assert_eq!(resp.body, b"helloworld");
-    for _ in 0..16 {
-      if LOG_CNT.with(Cell::get) > 0 {
-        break;
-      }
-      yield_now().await;
-    }
-    assert_eq!(LOG_CNT.with(Cell::get), 1);
-    assert_eq!(LOG_LVL.with(Cell::get), Some(Level::Info));
-    assert_eq!(LOG_BYTE.with(Cell::get), Some(10));
-    let msg = LOG_MSG.with(|msg| msg.borrow().clone());
-    assert!(
-      msg.starts_with("GET /stream 201 203.0.113.9 "),
-      "unexpected trace message: {msg}"
-    );
-    assert!(
-      msg.ends_with("us") || msg.ends_with("ms") || msg.ends_with('s'),
-      "expected duration suffix: {msg}"
-    );
-  });
-}
-
-#[test]
-fn trace_log_chains_with_user_on_done_callback() {
-  init_test_logger(LevelFilter::Info);
-  let user_done = Rc::new(Cell::new(None::<(u16, u64)>));
-  let seen = Rc::clone(&user_done);
-  let app = Router::new()
-    .get("/chain", move || {
-      let seen = Rc::clone(&seen);
-      async move {
-        let (tx, body) = StreamBody::channel(2);
-        let body = body.on_done(move |done| {
-          seen.set(Some((done.status.as_u16(), done.byte_cnt)));
-        });
-        let _ = tx.send(LocalBuf::from_static(b"abc")).await;
-        Response::stream(body)
-      }
-    })
-    .layer(TraceLog::new());
-
-  let resp = run_once(app, &request("GET", "/chain", "x", &[], &[]));
-  assert_eq!(resp.status, 200);
-  assert_eq!(resp.body, b"abc");
-  assert_eq!(user_done.get(), Some((200, 3)));
-  assert_eq!(LOG_CNT.with(Cell::get), 1);
-  assert_eq!(LOG_BYTE.with(Cell::get), Some(3));
-}
-
-/// Yields until the detached connection task emits at least one trace record.
-async fn wait_for_log() {
-  for _ in 0..20_000 {
-    if LOG_CNT.with(Cell::get) > 0 {
-      return;
-    }
-    yield_now().await;
-  }
-}
-
-/// Outer test layer that drops the inner response before `write_response`.
-#[derive(Clone, Copy)]
-struct DropRespLayer;
-
-/// Service produced by [`DropRespLayer`].
-struct DropRespSvc<Inner> {
-  /// Inner service whose response is dropped.
-  inner: Inner,
-}
-
-impl<Inner> Layer<Inner> for DropRespLayer {
-  type Service = DropRespSvc<Inner>;
-
-  fn wrap(&self, inner: Inner) -> Self::Service {
-    DropRespSvc { inner }
-  }
-}
-
-impl<S, Inner: Service<S>> Service<S> for DropRespSvc<Inner> {
-  async fn call(&self, ctx: Ctx<S>) -> Response {
-    let _dropped = self.inner.call(ctx).await;
-    Response::ok("aborted")
-  }
-}
-
-/// Asserts compressed wire headers, `Vary` merge and `TraceLog` record.
-async fn assert_compressed_trace(resp: &Resp, status: u16, raw_len: usize, prefix: &str) {
-  assert_eq!(resp.status, status);
-  assert_eq!(resp.header("content-encoding"), Some("zstd"));
-  assert_eq!(resp.header("vary"), Some("Origin, accept-encoding"));
-  assert_eq!(
-    resp.header("access-control-allow-origin"),
-    Some("https://app.example")
-  );
-  assert!(resp.body.len() < raw_len);
-  wait_for_log().await;
-  assert_eq!(LOG_CNT.with(Cell::get), 1);
-  assert_eq!(LOG_LVL.with(Cell::get), Some(Level::Info));
-  assert_eq!(LOG_BYTE.with(Cell::get), Some(resp.body.len() as u64));
-  assert_eq!(LOG_OUTCOME.with(|cell| cell.borrow().clone()), None);
-  let msg = LOG_MSG.with(|msg| msg.borrow().clone());
-  assert!(msg.starts_with(prefix), "unexpected trace message: {msg}");
-}
-
-#[test]
-fn trace_log_with_cors_real_ip_and_compression() {
-  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
-  let exec = Executor::with_driver_clock(Rc::clone(&driver));
-  exec.block_on(async move {
-    let payload = b"compressible-trace-payload-".repeat(32);
-    let stream_payload = payload.clone();
-    let deferred_payload = payload.clone();
-    let app = move || {
-      let stream_payload = stream_payload.clone();
-      let deferred_payload = deferred_payload.clone();
-      Router::new()
-        .get("/stream", move || {
-          let payload = stream_payload.clone();
-          async move {
-            let (tx, body) = StreamBody::channel(4);
-            spawn_local(async move {
-              let _ = tx.send(LocalBuf::from_vec(payload)).await;
-            })
-            .detach();
-            Response::stream(body)
-          }
-        })
-        .get("/deferred", move || {
-          let payload = deferred_payload.clone();
-          async move {
-            let (tx, body) = StreamBody::channel(4);
-            spawn_local(async move {
-              tx.set_status(StatusCode::CREATED);
-              let _ = tx.send(LocalBuf::from_vec(payload)).await;
-            })
-            .detach();
-            Response::stream_deferred(body)
-          }
-        })
-        .layer(Cors::new().with_origin(CorsOrigin::Echo))
-        .layer(TraceLog::new())
-        .layer(RealIp::new().trusted())
-    };
-
-    let header_li = [
-      ("accept-encoding", "zstd"),
-      ("origin", "https://app.example"),
-      ("x-real-ip", "203.0.113.9"),
-    ];
-
-    // Streaming response with builtin compression enabled.
-    init_test_logger(LevelFilter::Info);
-    let resp = request_once(
-      &driver,
-      app(),
-      &request("GET", "/stream", "x", &header_li, &[]),
-    )
-    .await;
-    assert_compressed_trace(&resp, 200, payload.len(), "GET /stream 200 203.0.113.9 ").await;
-
-    // Deferred-head response upgraded to compressed buffered body.
-    init_test_logger(LevelFilter::Info);
-    let resp = request_once(
-      &driver,
-      app(),
-      &request("GET", "/deferred", "x", &header_li, &[]),
-    )
-    .await;
-    assert_compressed_trace(&resp, 201, payload.len(), "GET /deferred 201 203.0.113.9 ").await;
-  });
-}
-
-#[test]
-fn trace_log_records_aborted_outcome() {
-  init_test_logger(LevelFilter::Info);
-  let app = Router::new()
-    .get("/abort", || async {
-      let (_tx, body) = StreamBody::channel(2);
-      Response::stream(body)
-    })
-    .layer(TraceLog::new())
-    .layer(DropRespLayer);
-
-  let resp = run_once(app, &request("GET", "/abort", "x", &[], &[]));
-  assert_eq!(resp.status, 200);
-  assert_eq!(resp.body, b"aborted");
-  assert_eq!(LOG_CNT.with(Cell::get), 1);
-  assert_eq!(LOG_LVL.with(Cell::get), Some(Level::Warn));
-  assert_eq!(LOG_BYTE.with(Cell::get), Some(0));
-  assert_eq!(
-    LOG_OUTCOME.with(|cell| cell.borrow().clone()),
-    Some("aborted".to_owned())
-  );
-}
-
-#[test]
-fn trace_log_records_io_err_on_client_drop() {
-  init_test_logger(LevelFilter::Info);
-  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
-  let exec = Executor::with_driver_clock(Rc::clone(&driver));
-  exec.block_on(async move {
-    let dropped = Rc::new(Cell::new(false));
-    let dropped_in = Rc::clone(&dropped);
-    let app = Router::new()
-      .get("/io-err", move || {
-        let dropped = Rc::clone(&dropped_in);
-        async move {
-          let (tx, body) = StreamBody::channel(2);
-          spawn_local(async move {
-            let _ = tx.send(LocalBuf::from_static(b"first")).await;
-            while !dropped.get() {
-              yield_now().await;
-            }
-            for _ in 0..4096 {
-              if tx.send(LocalBuf::from_vec(vec![b'z'; 4096])).await.is_err() {
-                break;
-              }
-            }
-          })
-          .detach();
-          Response::stream(body)
-        }
-      })
-      .layer(TraceLog::new());
-
-    let (listener, addr) = listen(&driver);
-    let flag = ShutdownFlag::new();
-    let srv = Server::with_listener(listener)
-      .cfg(SrvCfg::new().with_drain_timeout(Duration::from_millis(50)))
-      .with_shutdown_flag(flag);
-    let srv_task = spawn_local(async move { srv.serve(app).await });
-
-    let mut client = connect(&driver, addr).await;
-    client.send(&request("GET", "/io-err", "x", &[], &[])).await;
-    let _ = client.recv_head().await;
-    drop(client);
-    dropped.set(true);
-
-    wait_for_log().await;
-    drop(srv_task);
-
-    assert_eq!(LOG_CNT.with(Cell::get), 1);
-    assert_eq!(LOG_LVL.with(Cell::get), Some(Level::Error));
-    assert_eq!(
-      LOG_OUTCOME.with(|cell| cell.borrow().clone()),
-      Some("io_err".to_owned())
-    );
-  });
-}
-
-#[test]
-fn trace_log_maps_4xx_and_5xx_status() {
-  let app = || {
-    Router::new()
-      .get("/err", || async {
-        Response::new(StatusCode::INTERNAL_SERVER_ERROR)
-      })
-      .layer(TraceLog::new())
-  };
-
-  init_test_logger(LevelFilter::Info);
-  let resp = run_once(app(), &request("GET", "/missing", "x", &[], &[]));
-  assert_eq!(resp.status, 404);
-  assert_eq!(LOG_CNT.with(Cell::get), 1);
-  assert_eq!(LOG_LVL.with(Cell::get), Some(Level::Warn));
-  assert_eq!(LOG_OUTCOME.with(|cell| cell.borrow().clone()), None);
-  let msg = LOG_MSG.with(|msg| msg.borrow().clone());
-  assert!(msg.starts_with("GET /missing 404 127.0.0.1 "), "msg: {msg}");
-
-  init_test_logger(LevelFilter::Info);
-  let resp = run_once(app(), &request("GET", "/err", "x", &[], &[]));
-  assert_eq!(resp.status, 500);
-  assert_eq!(LOG_CNT.with(Cell::get), 1);
-  assert_eq!(LOG_LVL.with(Cell::get), Some(Level::Error));
-  assert_eq!(LOG_OUTCOME.with(|cell| cell.borrow().clone()), None);
-  let msg = LOG_MSG.with(|msg| msg.borrow().clone());
-  assert!(msg.starts_with("GET /err 500 127.0.0.1 "), "msg: {msg}");
-  assert_eq!(DurFmt(Duration::from_micros(42)).to_string(), "42us");
-  assert_eq!(DurFmt(Duration::from_millis(12)).to_string(), "12ms");
-  let _header_li: HeaderLi = Default::default();
-  let _ver = Version::Http11;
-}
+mod part2;
