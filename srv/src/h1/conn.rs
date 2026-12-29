@@ -129,8 +129,9 @@ impl<S: AsyncReadRent + AsyncWriteRentVec> H1Conn<S> {
           // No executor means a pure synchronous read: no clock to arm.
           head_deadline = Some(now.saturating_add(dur_to_ns(self.head_timeout)));
         }
-        let cnt = match head_deadline.and_then(|d| try_now_ns().ok().map(|n| (d, n))) {
-          Some((deadline, now)) => {
+        let cnt = match head_deadline {
+          Some(deadline) => {
+            let now = try_now_ns().map_err(|err| SrvError::Io(err.into()))?;
             // An elapsed budget fails before the read, so a buffered socket
             // cannot serve one more round after the deadline.
             if now >= deadline {

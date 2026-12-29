@@ -38,7 +38,9 @@ pub(crate) async fn write_response(
     Body::Empty => {
       let head_len = if is_head { empty_len.unwrap_or(0) } else { 0 };
       let head = build_head(status, &header_li, Some(head_len));
-      let _ = writer.write_head(head, true).await;
+      if writer.write_head(head, true).await.is_err() {
+        let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
+      }
     }
     Body::Buf(buf) => {
       #[cfg(feature = "compress")]
@@ -49,9 +51,13 @@ pub(crate) async fn write_response(
       };
       let head = build_head(status, &header_li, Some(buf.len() as u64));
       if is_head || status.is_bodyless() {
-        let _ = writer.write_head(head, true).await;
-      } else if writer.write_head(head, false).await.is_ok() {
-        let _ = writer.write_chunk(&buf, true).await;
+        if writer.write_head(head, true).await.is_err() {
+          let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
+        }
+      } else if writer.write_head(head, false).await.is_err()
+        || writer.write_chunk(&buf, true).await.is_err()
+      {
+        let _ = writer.reset(h3_code::H3_INTERNAL_ERROR);
       }
     }
     Body::File { file, offset, len } => {

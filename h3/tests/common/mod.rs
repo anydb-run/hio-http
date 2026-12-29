@@ -57,7 +57,7 @@ impl Runtime {
     let core = NetCore::new(Rc::clone(&self.driver));
     let prev = CURRENT_NET.with(|slot| slot.borrow_mut().replace(core));
     let _guard = NetGuard(prev);
-    Executor::new(Rc::clone(&self.driver)).block_on(fut)
+    Executor::new(Rc::clone(&self.driver)).block_on(Box::pin(fut))
   }
 }
 

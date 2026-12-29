@@ -528,23 +528,29 @@ async fn pump_h1_req_body<I>(
     }
     gate.mark_sent();
   }
-  let deadline = try_now_ns()
-    .ok()
-    .map(|now| now.saturating_add(dur_to_ns(body_timeout)));
+  let dl = match try_now_ns() {
+    Ok(now) => now.saturating_add(dur_to_ns(body_timeout)),
+    Err(err) => {
+      tx.fail(SrvError::Io(err.into()));
+      return;
+    }
+  };
   let mut total: usize = 0;
   loop {
-    let chunk_res = match deadline.and_then(|d| try_now_ns().ok().map(|n| (d, n))) {
-      Some((dl, now)) => {
-        if now >= dl {
-          Err(SrvError::Timeout)
-        } else {
-          match exec_timeout_at(Deadline::Ns(dl), conn.read_body_chunk()).await {
-            Ok(res) => res,
-            Err(_) => Err(SrvError::Timeout),
-          }
-        }
+    let now = match try_now_ns() {
+      Ok(now) => now,
+      Err(err) => {
+        tx.fail(SrvError::Io(err.into()));
+        return;
       }
-      None => conn.read_body_chunk().await,
+    };
+    let chunk_res = if now >= dl {
+      Err(SrvError::Timeout)
+    } else {
+      match exec_timeout_at(Deadline::Ns(dl), conn.read_body_chunk()).await {
+        Ok(res) => res,
+        Err(_) => Err(SrvError::Timeout),
+      }
     };
     let buf = match chunk_res {
       Ok(Some(chunk)) => {

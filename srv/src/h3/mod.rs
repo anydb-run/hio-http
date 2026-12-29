@@ -502,28 +502,37 @@ async fn pump_h3_req_body(
   body_timeout: Duration,
   peer: SocketAddr,
 ) -> StdResult<(), H3Error> {
-  let deadline = try_now_ns()
-    .ok()
-    .map(|now| now.saturating_add(dur_to_ns(body_timeout)));
+  let dl = match try_now_ns() {
+    Ok(now) => now.saturating_add(dur_to_ns(body_timeout)),
+    Err(err) => {
+      tx.fail(SrvError::Io(err.into()));
+      let _ = body.stop_sending(h3_code::H3_REQUEST_CANCELLED);
+      return Ok(());
+    }
+  };
   let mut total: usize = 0;
   loop {
-    let chunk_res = match deadline.and_then(|d| try_now_ns().ok().map(|n| (d, n))) {
-      Some((dl, now)) => {
-        if now >= dl {
+    let now = match try_now_ns() {
+      Ok(now) => now,
+      Err(err) => {
+        tx.fail(SrvError::Io(err.into()));
+        let _ = body.stop_sending(h3_code::H3_REQUEST_CANCELLED);
+        return Ok(());
+      }
+    };
+    let chunk_res = if now >= dl {
+      tx.fail(SrvError::Timeout);
+      let _ = body.stop_sending(h3_code::H3_REQUEST_CANCELLED);
+      return Ok(());
+    } else {
+      match exec_timeout_at(Deadline::Ns(dl), body.next_chunk(REQ_STREAM_CHUNK_MAX)).await {
+        Ok(res) => res,
+        Err(_) => {
           tx.fail(SrvError::Timeout);
           let _ = body.stop_sending(h3_code::H3_REQUEST_CANCELLED);
           return Ok(());
         }
-        match exec_timeout_at(Deadline::Ns(dl), body.next_chunk(REQ_STREAM_CHUNK_MAX)).await {
-          Ok(res) => res,
-          Err(_) => {
-            tx.fail(SrvError::Timeout);
-            let _ = body.stop_sending(h3_code::H3_REQUEST_CANCELLED);
-            return Ok(());
-          }
-        }
       }
-      None => body.next_chunk(REQ_STREAM_CHUNK_MAX).await,
     };
     let chunk = match chunk_res {
       Ok(Some(chunk)) => chunk,
